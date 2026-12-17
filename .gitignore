@@ -1,0 +1,33 @@
+# Binaries
+/bin/
+*.exe
+*.test
+
+# Go
+go.sum
+vendor/
+
+# Node
+ts/frontend/node_modules/
+ts/frontend/build/
+ts/frontend/.env*
+
+# TypeScript
+ts/dist/
+*.tsbuildinfo
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# Build artifacts
+*.tar.gz

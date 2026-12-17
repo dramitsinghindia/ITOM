@@ -16,7 +16,7 @@ import (
 // same package, so no external imports are needed.
 
 // RunDemo wires the full pipeline together end-to-end using the in-memory
-// ports defined in mem_ports_1.go. It simulates a storm where a database
+// ports defined in mem_ports.go. It simulates a storm where a database
 // failure cascades to web and API tiers, then shows root-cause scoring and
 // group resolution.
 //

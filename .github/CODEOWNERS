@@ -1,0 +1,21 @@
+# CODEOWNERS
+# These users/teams will be automatically requested for review
+# when a PR modifies matching files.
+
+* @dramitsinghindia
+
+# Go pipeline - all Go files
+/go/pipeline/ @dramitsinghindia
+
+# TypeScript modules
+/ts/ @dramitsinghindia
+
+# Infrastructure
+/docker-compose.yml @dramitsinghindia
+/k8s/ @dramitsinghindia
+/.github/ @dramitsinghindia
+
+# Documentation
+/README.md @dramitsinghindia
+/openapi.yaml @dramitsinghindia
+/CONTRIBUTORS.md @dramitsinghindia

@@ -74,6 +74,14 @@ export class PipelineOrchestratorGlue {
     this.mappings.push(m);
   }
 
+  listMappings(): RunbookMapping[] {
+    return this.mappings.map((m) => ({ ...m }));
+  }
+
+  listCis(): Record<string, CiMetadata> {
+    return Object.fromEntries(this.ciRegistry.entries());
+  }
+
   /**
    * Process a correlated group: find matching runbooks and submit remediation
    * runs for the root cause CI. Idempotent per (group_id, runbookId).

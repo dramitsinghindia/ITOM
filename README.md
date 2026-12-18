@@ -133,17 +133,16 @@ curl -X POST http://localhost:8081/v1/runs \
   }'
 ```
 
-### 6. Production Multi-Tenant Authentication
+### 6. Enterprise Features & Production Governance
 
-For production deployments, enable fail-closed API key authentication on both services:
-
-- `REQUIRE_AUTH=true`
-- `API_KEYS=key-t1:t1,key-t2:t2`
-- `ORCHESTRATOR_WEBHOOK_KEY=<shared-internal-secret>` (on `itom-pipeline`)
-- `INTERNAL_WEBHOOK_KEY=<shared-internal-secret>` (on `itom-orchestrator`)
-- `RUNBOOK_SIGNING_SECRET=<hmac-secret>` (on `itom-orchestrator`)
-
-Clients authenticate with `-H "X-API-Key: key-t1"` or `-H "Authorization: Bearer key-t1"`. Cross-tenant requests are rejected with `403` / `404`.
+- **Multi-Source Alert Ingestion**: Normalize webhooks natively via `POST /v1/ingest/alertmanager`, `POST /v1/ingest/datadog`, and `POST /v1/ingest/cloudwatch` (in addition to CEM `POST /v1/events`).
+- **Unbound Alert Triage & Dynamic Maintenance**: Inspect unbound alerts at `GET /v1/unbound-alerts`, bind nodes to CIs at `POST /v1/unbound-alerts/:id/bind`, and manage maintenance windows via `/v1/maintenance`.
+- **Resilience & Durable Storage**:
+  - Go pipeline supports disk snapshots (`DATA_SNAPSHOT_PATH`), distributed Redis group/dedup persistence (`USE_REDIS=true`), Kafka consumer group workers with DLQ (`USE_KAFKA=true`, `KAFKA_CONSUMER_ENABLED=true`), circuit breakers around external CMDB/Topology HTTP adapters, flapping detection, stale-group expiration, and SRE RCA feedback (`POST /v1/groups/:id/rca-feedback`).
+  - TypeScript orchestrator supports durable JSONL/snapshot storage (`DATA_DIR`), SHA-256 hash-chained audit logs (`GET /v1/audit/verify`), Ed25519 asymmetric or HMAC runbook signatures (`RUNBOOK_ED25519_PUBLIC_KEY` / `RUNBOOK_SIGNING_SECRET`), SSRF-guarded `http.webhook` + collector execution (`COLLECTOR_URL`), and outbound notifications (`NOTIFICATION_WEBHOOK_URL`).
+  - PostgreSQL schema migration available in `migrations/001_init.sql`.
+- **Authentication & RBAC**: Enable fail-closed API key and HS256 JWT authentication (`REQUIRE_AUTH=true`, `API_KEYS=key-t1:t1`, `JWT_SECRET=...`). With JWT auth on the orchestrator, requester principals and roles are derived strictly from the verified JWT claims.
+- **Observability & Live Streams**: Prometheus metrics at `GET /metrics` on both `:8080` and `:8081`, structured JSON logs with W3C `traceparent` / `X-Trace-ID`, and live SSE streams at `GET /v1/stream`.
 
 ## Local Development & Testing
 

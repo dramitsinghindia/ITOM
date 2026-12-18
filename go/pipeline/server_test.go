@@ -69,8 +69,8 @@ func TestServerEndToEndIngestionAndCorrelation(t *testing.T) {
 	if groups[0].AlertCount != 3 || groups[0].RawEvents != 3 {
 		t.Fatalf("expected 3 deduped alerts and 3 correlated raw events (4th was noise-reduced by deduper), got alerts=%d raw=%d", groups[0].AlertCount, groups[0].RawEvents)
 	}
-	if s.eventsIngested.Load() != 4 {
-		t.Fatalf("expected 4 ingested events, got %d", s.eventsIngested.Load())
+	if s.Metrics.EventsIngested.Load() != 4 {
+		t.Fatalf("expected 4 ingested events, got %d", s.Metrics.EventsIngested.Load())
 	}
 	// Escalate db01? No, send a new escalation on web01 (major -> critical) to verify RawEvents updates on emit.
 	escBody, _ := json.Marshal([]Event{

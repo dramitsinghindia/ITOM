@@ -3,7 +3,7 @@ WORKDIR /app
 COPY ts/package*.json ./
 RUN npm install --no-audit --no-fund
 COPY ts/tsconfig.json ./
-COPY ts/index.ts ts/server.ts ./
+COPY ts/index.ts ts/server.ts ts/auth.ts ./
 COPY ts/orchestrator ./orchestrator
 COPY ts/service-map ./service-map
 COPY ts/glue ./glue

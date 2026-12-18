@@ -18,5 +18,26 @@ export {
   type RunState,
   type ParamType,
 } from './orchestrator';
-export { InMemoryRuntime, signRunbook, type FakeRuntimeOptions } from './runtime';
-export { OrchestratorAPI, makeHandlers, type ActiveRunState, type RunStatusView, type RunRecord } from './orchestrator-api';
+export {
+  InMemoryRuntime,
+  signRunbook,
+  signRunbookEd25519,
+  verifyRunbookEd25519,
+  type FakeRuntimeOptions,
+} from './runtime';
+export {
+  DurableStore,
+  computeAuditHash,
+  verifyAuditChain,
+  type ChainedAuditEntry,
+  type PersistedSnapshot,
+} from './durable-store';
+export { ActionExecutorRegistry, isPrivateHost, type ExecutorConfig } from './executors';
+export {
+  OrchestratorAPI,
+  makeHandlers,
+  type ActiveRunState,
+  type RunStatusView,
+  type RunRecord,
+  type RunEventListener,
+} from './orchestrator-api';

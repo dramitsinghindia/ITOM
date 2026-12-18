@@ -1,0 +1,67 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: itom-default-deny
+  namespace: itom
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+  - Egress
+
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: itom-pipeline-policy
+  namespace: itom
+spec:
+  podSelector:
+    matchLabels:
+      app: itom-pipeline
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  - ports:
+    - protocol: TCP
+      port: 8080
+  egress:
+  - to:
+    - podSelector:
+        matchLabels:
+          app: itom-orchestrator
+    ports:
+    - protocol: TCP
+      port: 8081
+  - ports:
+    - protocol: TCP
+      port: 6379
+    - protocol: TCP
+      port: 9092
+    - protocol: UDP
+      port: 53
+
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: itom-orchestrator-policy
+  namespace: itom
+spec:
+  podSelector:
+    matchLabels:
+      app: itom-orchestrator
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  - ports:
+    - protocol: TCP
+      port: 8081
+  egress:
+  - ports:
+    - protocol: TCP
+      port: 443
+    - protocol: UDP
+      port: 53

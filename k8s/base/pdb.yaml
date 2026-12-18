@@ -1,0 +1,22 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: itom-pipeline-pdb
+  namespace: itom
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: itom-pipeline
+
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: itom-orchestrator-pdb
+  namespace: itom
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: itom-orchestrator

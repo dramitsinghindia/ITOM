@@ -1,15 +1,17 @@
 import { useState, useEffect } from 'react';
-import { LayoutDashboard, AlertCircle, Terminal, ShieldAlert } from 'lucide-react';
+import { LayoutDashboard, AlertCircle, Terminal, ShieldAlert, Settings2 } from 'lucide-react';
 import ServiceMap from './components/ServiceMap';
 import AlertList from './components/AlertList';
 import RunbookDashboard from './components/RunbookDashboard';
+import OperationsPanel from './components/OperationsPanel';
 import api from './services/api';
 
-type View = 'map' | 'alerts' | 'runbooks';
+type View = 'map' | 'alerts' | 'runbooks' | 'ops';
 
 function App() {
   const [view, setView] = useState<View>('map');
   const [tenantId, setTenantId] = useState<string>('default');
+  const [refreshTick, setRefreshTick] = useState<number>(0);
   const [health, setHealth] = useState<{ pipeline: boolean; orchestrator: boolean }>({
     pipeline: false,
     orchestrator: false,
@@ -19,10 +21,35 @@ function App() {
     api.checkHealth().then(setHealth);
   }, []);
 
+  useEffect(() => {
+    if (typeof EventSource === 'undefined') return;
+    const sources: EventSource[] = [];
+    const onLiveEvent = () => setRefreshTick((t) => t + 1);
+    try {
+      const pipeStream = new EventSource(`${api.pipelineUrl}/v1/stream`);
+      pipeStream.addEventListener('group.updated', onLiveEvent);
+      sources.push(pipeStream);
+    } catch {
+      // Ignore SSE errors when offline
+    }
+    try {
+      const orchStream = new EventSource(`${api.orchestratorUrl}/v1/stream`);
+      orchStream.addEventListener('run.updated', onLiveEvent);
+      orchStream.addEventListener('service-map.updated', onLiveEvent);
+      sources.push(orchStream);
+    } catch {
+      // Ignore SSE errors when offline
+    }
+    return () => {
+      for (const s of sources) s.close();
+    };
+  }, [tenantId]);
+
   const nav: { id: View; label: string; icon: React.ElementType }[] = [
     { id: 'map', label: 'Service Map', icon: LayoutDashboard },
     { id: 'alerts', label: 'Alerts', icon: AlertCircle },
     { id: 'runbooks', label: 'Runbooks', icon: Terminal },
+    { id: 'ops', label: 'Operations', icon: Settings2 },
   ];
 
   const allUp = health.pipeline && health.orchestrator;
@@ -73,9 +100,10 @@ function App() {
       </nav>
 
       <div className="max-w-7xl mx-auto p-6">
-        {view === 'map' && <ServiceMap tenantId={tenantId} />}
-        {view === 'alerts' && <AlertList tenantId={tenantId} />}
-        {view === 'runbooks' && <RunbookDashboard tenantId={tenantId} />}
+        {view === 'map' && <ServiceMap tenantId={tenantId} refreshTick={refreshTick} />}
+        {view === 'alerts' && <AlertList tenantId={tenantId} refreshTick={refreshTick} />}
+        {view === 'runbooks' && <RunbookDashboard tenantId={tenantId} refreshTick={refreshTick} />}
+        {view === 'ops' && <OperationsPanel tenantId={tenantId} />}
       </div>
     </div>
   );

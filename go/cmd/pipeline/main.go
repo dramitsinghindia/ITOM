@@ -1,12 +1,10 @@
 // Package main is the entry point for the ITOM alert pipeline service.
-//
-// Run with: go run ./go/cmd/pipeline
-// Build with: go build -o bin/itom-pipeline ./go/cmd/pipeline
 package main
 
 import (
 	"context"
-	"log"
+	"encoding/json"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -19,12 +17,16 @@ import (
 )
 
 func main() {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	s := pipeline.NewServer()
 
 	defaultTenant := envOr("TENANT_ID", "default")
 	requireAuth := strings.EqualFold(os.Getenv("REQUIRE_AUTH"), "true")
 	apiKeys := parseAPIKeys(os.Getenv("API_KEYS"))
-	s.Gateway.Tenants = pipeline.DevTenantResolver{
+	jwtSecret := []byte(strings.TrimSpace(os.Getenv("JWT_SECRET")))
+
+	s.Gateway.Tenants = pipeline.EnterpriseTenantResolver{
+		JWTSecret:     jwtSecret,
 		APIKeys:       apiKeys,
 		RequireAuth:   requireAuth,
 		DefaultTenant: defaultTenant,
@@ -34,19 +36,20 @@ func main() {
 		s.CORSOrigin = cors
 	}
 
-	// Wire demo topology/CMDB/changes by default for out-of-the-box local operation,
-	// overridden whenever production service endpoints are configured.
-	s.Gateway.CIs = pipeline.CIByNode{
+	// Seed demo CI bindings & topology; overridden if external CMDB/Topology URLs are provided.
+	s.CIStore = pipeline.NewDynamicCIStore(map[string]string{
 		"web01": "ci-web", "web02": "ci-web",
 		"db01": "ci-db", "db02": "ci-db",
-		"db-orders": "db-orders",
-		"app-cart":  "app-cart",
-		"app-pay":   "app-pay",
-		"app-catalog": "app-catalog",
+		"db-orders":    "db-orders",
+		"app-cart":     "app-cart",
+		"app-pay":      "app-pay",
+		"app-catalog":  "app-catalog",
 		"svc-checkout": "svc-checkout",
-		"host-db1": "host-db1",
-		"api01": "ci-api",
-	}
+		"host-db1":     "host-db1",
+		"api01":        "ci-api",
+	})
+	s.Gateway.CIs = s.CIStore
+
 	s.Correlator.Topo = pipeline.MemTopo{
 		"svc-checkout": {"app-cart", "app-pay", "app-catalog"},
 		"app-cart":     {"db-orders"},
@@ -65,24 +68,83 @@ func main() {
 
 	var closers []func() error
 
+	if snapPath := strings.TrimSpace(os.Getenv("DATA_SNAPSHOT_PATH")); snapPath != "" {
+		fp, err := pipeline.NewFileBackedPersistence(snapPath)
+		if err != nil {
+			logger.Error("failed to initialize file-backed persistence", "path", snapPath, "err", err)
+			os.Exit(1)
+		}
+		s.Persistence = fp
+		logger.Info("using file-backed persistence", "path", snapPath)
+	}
+
 	if redisAddr := strings.TrimSpace(os.Getenv("REDIS_ADDR")); redisAddr != "" && os.Getenv("USE_REDIS") == "true" {
 		rs := adapters.NewRedisStore(redisAddr, os.Getenv("REDIS_PASSWORD"), 0, time.Hour)
+		rp := adapters.NewRedisPersistence(redisAddr, os.Getenv("REDIS_PASSWORD"), 0, 7*24*time.Hour)
 		s.Deduper.Store = rs
-		s.ReadyCheck = rs.Ping
-		closers = append(closers, rs.Close)
-		log.Printf("using Redis dedup store at %s", redisAddr)
+		s.Persistence = rp
+		s.ReadyCheck = rp.Ping
+		closers = append(closers, rs.Close, rp.Close)
+		logger.Info("using Redis dedup & group persistence", "addr", redisAddr)
 	}
+
 	if brokers := strings.TrimSpace(os.Getenv("KAFKA_BROKERS")); brokers != "" && os.Getenv("USE_KAFKA") == "true" {
-		kp := adapters.NewKafkaProducer(strings.Split(brokers, ","), pipeline.TopicNormalized)
+		brokerList := strings.Split(brokers, ",")
+		kp := adapters.NewKafkaProducer(brokerList, pipeline.TopicNormalized)
 		s.ExtraProducer = kp
 		closers = append(closers, kp.Close)
-		log.Printf("forwarding events to Kafka brokers %s", brokers)
+
+		if os.Getenv("KAFKA_CONSUMER_ENABLED") == "true" {
+			ctxWorker, cancelWorkers := context.WithCancel(context.Background())
+			closers = append(closers, func() error { cancelWorkers(); return nil })
+
+			dedupReader := adapters.NewKafkaReader(brokerList, pipeline.TopicNormalized, "itom-deduper")
+			corrReader := adapters.NewKafkaReader(brokerList, pipeline.TopicDeduped, "itom-correlator")
+			closers = append(closers, dedupReader.Close, corrReader.Close)
+
+			go (&adapters.KafkaWorker{
+				Reader: dedupReader,
+				DLQ:    kp,
+				Handler: func(ctx context.Context, _ string, value []byte) error {
+					var ev pipeline.Event
+					if err := json.Unmarshal(value, &ev); err != nil {
+						return err
+					}
+					_, err := s.Deduper.Handle(ctx, &ev)
+					return err
+				},
+			}).Run(ctxWorker)
+
+			go (&adapters.KafkaWorker{
+				Reader: corrReader,
+				DLQ:    kp,
+				Handler: func(ctx context.Context, _ string, value []byte) error {
+					var alert pipeline.Alert
+					if err := json.Unmarshal(value, &alert); err != nil {
+						return err
+					}
+					if alert.State == pipeline.StateSuppressed || alert.CIID == "" {
+						return nil
+					}
+					_, err := s.Correlator.Handle(ctx, &alert)
+					return err
+				},
+			}).Run(ctxWorker)
+			logger.Info("kafka consumer workers started", "brokers", brokers)
+		}
 	}
+
 	if cmdbURL := strings.TrimSpace(os.Getenv("CMDB_URL")); cmdbURL != "" {
-		s.Gateway.CIs = adapters.NewCMDBCIResolver(cmdbURL, 2*time.Second)
+		s.Gateway.CIs = adapters.NewResilientCIResolver(
+			adapters.NewCMDBCIResolver(cmdbURL, 2*time.Second),
+			adapters.NewCircuitBreaker(5, 30*time.Second),
+		)
 	}
 	if topoURL := strings.TrimSpace(os.Getenv("TOPOLOGY_URL")); topoURL != "" {
-		s.Correlator.Topo = adapters.NewTopologyService(topoURL, 2*time.Second)
+		s.Correlator.Topo = &adapters.ResilientTopology{
+			Inner:   adapters.NewTopologyService(topoURL, 2*time.Second),
+			Breaker: adapters.NewCircuitBreaker(5, 30*time.Second),
+		}
 	}
 	if maintURL := strings.TrimSpace(os.Getenv("MAINTENANCE_URL")); maintURL != "" {
 		s.Deduper.Maintenance = adapters.NewMaintenanceChecker(maintURL, 2*time.Second)
@@ -92,8 +154,12 @@ func main() {
 	}
 	if webhookURL := strings.TrimSpace(os.Getenv("ORCHESTRATOR_WEBHOOK_URL")); webhookURL != "" {
 		s.SetWebhook(webhookURL, strings.TrimSpace(os.Getenv("ORCHESTRATOR_WEBHOOK_KEY")), 5*time.Second)
-		log.Printf("orchestrator correlation webhook enabled: %s", webhookURL)
+		logger.Info("orchestrator correlation webhook enabled", "url", webhookURL)
 	}
+
+	ctxSweeper, cancelSweeper := context.WithCancel(context.Background())
+	defer cancelSweeper()
+	s.StartSweeper(ctxSweeper, time.Minute, 2*time.Hour)
 
 	port := envOr("PORT", "8080")
 	addr := port
@@ -106,14 +172,15 @@ func main() {
 		Handler:           s.Routes(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      15 * time.Second,
+		WriteTimeout:      0,
 		IdleTimeout:       60 * time.Second,
 	}
 
 	go func() {
-		log.Printf("ITOM alert pipeline starting on %s (auth_required=%v)", addr, requireAuth || len(apiKeys) > 0)
+		logger.Info("ITOM alert pipeline starting", "addr", addr, "auth_required", requireAuth || len(apiKeys) > 0 || len(jwtSecret) > 0)
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("server failed: %v", err)
+			logger.Error("server failed", "err", err)
+			os.Exit(1)
 		}
 	}()
 
@@ -121,15 +188,16 @@ func main() {
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
 
-	log.Println("shutting down ITOM alert pipeline...")
+	logger.Info("shutting down ITOM alert pipeline")
+	cancelSweeper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := httpServer.Shutdown(ctx); err != nil {
-		log.Printf("http shutdown error: %v", err)
+		logger.Error("http shutdown error", "err", err)
 	}
 	for _, closeFn := range closers {
 		if err := closeFn(); err != nil {
-			log.Printf("resource close error: %v", err)
+			logger.Error("resource close error", "err", err)
 		}
 	}
 }

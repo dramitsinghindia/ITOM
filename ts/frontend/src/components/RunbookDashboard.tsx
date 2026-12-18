@@ -1,46 +1,68 @@
 import { useState, useEffect, useCallback } from 'react';
-import { Terminal, Shield, CheckCircle } from 'lucide-react';
-import api, { RunbookInfo, RunStatusInfo, AuditEntryInfo } from '../services/api';
+import { Terminal, Shield, CheckCircle, ShieldCheck } from 'lucide-react';
+import api, { RunbookInfo, RunStatusInfo, AuditEntryInfo, AuditVerifyResult } from '../services/api';
 
 interface RunbookDashboardProps {
   tenantId?: string;
+  refreshTick?: number;
 }
 
-function RunbookDashboard({ tenantId = 'default' }: RunbookDashboardProps) {
+function RunbookDashboard({ tenantId = 'default', refreshTick = 0 }: RunbookDashboardProps) {
   const [runbooks, setRunbooks] = useState<RunbookInfo[]>([]);
   const [runs, setRuns] = useState<RunStatusInfo[]>([]);
   const [auditEntries, setAuditEntries] = useState<AuditEntryInfo[]>([]);
+  const [auditVerify, setAuditVerify] = useState<AuditVerifyResult | null>(null);
+  const [frozenCis, setFrozenCis] = useState<string[]>([]);
+  const [targetCiId, setTargetCiId] = useState<string>('db-orders');
   const [targetEnv, setTargetEnv] = useState<'staging' | 'prod'>('staging');
+  const [selectedRb, setSelectedRb] = useState<RunbookInfo | null>(null);
+  const [paramValues, setParamValues] = useState<Record<string, string>>({});
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
-    const [rbs, activeRuns] = await Promise.all([
+    const [rbs, activeRuns, freezes, verify] = await Promise.all([
       api.getRunbooks(tenantId),
       api.getRuns(tenantId),
+      api.getChangeFreezes(tenantId),
+      api.verifyAuditChain(tenantId),
     ]);
     setRunbooks(rbs);
     setRuns(activeRuns);
+    setFrozenCis(freezes);
+    setAuditVerify(verify);
   }, [tenantId]);
 
   useEffect(() => {
     refresh();
-  }, [refresh]);
+  }, [refresh, refreshTick]);
 
-  const handleExecute = async (rb: RunbookInfo) => {
-    setStatusMsg(null);
-    const defaultParams: Record<string, string> = {};
+  const openRunner = (rb: RunbookInfo) => {
+    const defaults: Record<string, string> = {};
     for (const p of rb.parameters ?? []) {
-      defaultParams[p.name] = p.name === 'namespace' ? 'shop' : p.name === 'deployment' ? 'cart' : 'orders-db';
+      defaults[p.name] = p.name === 'namespace' ? 'shop' : p.name === 'deployment' ? 'cart' : 'orders-db';
+    }
+    setParamValues(defaults);
+    setSelectedRb(rb);
+  };
+
+  const handleExecute = async (rb: RunbookInfo, customParams?: Record<string, string>) => {
+    setStatusMsg(null);
+    const paramsToUse = customParams ?? {};
+    if (!customParams) {
+      for (const p of rb.parameters ?? []) {
+        paramsToUse[p.name] = p.name === 'namespace' ? 'shop' : p.name === 'deployment' ? 'cart' : 'orders-db';
+      }
     }
     try {
       const res = await api.submitRun(tenantId, {
         runbook: { id: rb.id },
-        targetCi: { id: 'db-orders', environment: targetEnv },
-        params: defaultParams,
+        targetCi: { id: targetCiId, environment: targetEnv },
+        params: paramsToUse,
         triggeredBy: { id: `alice-${tenantId}`, tenantId, roles: ['runbook:execute'] },
       });
       const id = res.run_id ?? res.runId ?? '';
-      setStatusMsg(`Run ${id} -> ${res.state}`);
+      setStatusMsg(`Run ${id} -> ${res.state}${res.reason ? ` (${res.reason})` : ''}`);
+      setSelectedRb(null);
       await refresh();
     } catch (e) {
       setStatusMsg(`Execution error: ${(e as Error).message}`);
@@ -71,13 +93,33 @@ function RunbookDashboard({ tenantId = 'default' }: RunbookDashboardProps) {
     }
   };
 
+  const isFrozen = frozenCis.includes(targetCiId);
+
   return (
     <div className="bg-white rounded-xl shadow border border-slate-200 p-6">
-      <div className="flex items-center justify-between mb-6">
-        <h2 className="text-lg font-semibold">Runbook Automation</h2>
-        <div className="flex items-center gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-4 mb-6">
+        <div className="flex items-center gap-3">
+          <h2 className="text-lg font-semibold">Runbook Automation</h2>
+          {auditVerify && (
+            <span className={`flex items-center gap-1 text-xs px-2 py-0.5 rounded-full ${
+              auditVerify.valid ? 'bg-green-50 text-green-700' : 'bg-red-50 text-red-700'
+            }`}>
+              <ShieldCheck className="h-3.5 w-3.5" />
+              Audit chain {auditVerify.valid ? `verified (${auditVerify.checked})` : 'TAMPERED'}
+            </span>
+          )}
+        </div>
+        <div className="flex flex-wrap items-center gap-3">
           <label className="text-xs text-slate-600 flex items-center gap-1.5">
-            Target Env:
+            Target CI:
+            <input
+              value={targetCiId}
+              onChange={(e) => setTargetCiId(e.target.value)}
+              className="border border-slate-300 rounded px-2 py-1 text-xs w-28"
+            />
+          </label>
+          <label className="text-xs text-slate-600 flex items-center gap-1.5">
+            Env:
             <select
               value={targetEnv}
               onChange={(e) => setTargetEnv(e.target.value as 'staging' | 'prod')}
@@ -89,10 +131,16 @@ function RunbookDashboard({ tenantId = 'default' }: RunbookDashboardProps) {
           </label>
           <div className="flex items-center gap-2">
             <Terminal className="h-5 w-5 text-blue-600" />
-            <span className="text-sm font-medium text-slate-600">{runbooks.length} configured runbooks</span>
+            <span className="text-sm font-medium text-slate-600">{runbooks.length} runbooks</span>
           </div>
         </div>
       </div>
+
+      {isFrozen && (
+        <div className="mb-4 p-3 rounded bg-amber-50 border border-amber-200 text-xs text-amber-800">
+          Target CI <strong>{targetCiId}</strong> is currently under a Change Freeze; runs will be rejected at preflight.
+        </div>
+      )}
 
       {statusMsg && (
         <div className="mb-4 p-3 rounded bg-slate-100 text-xs font-mono text-slate-800">{statusMsg}</div>
@@ -110,20 +158,62 @@ function RunbookDashboard({ tenantId = 'default' }: RunbookDashboardProps) {
               </div>
               <p className="text-xs text-slate-500 mb-4">ID: {rb.id} • Version {rb.version}</p>
             </div>
-            <div className="flex items-center justify-between pt-3 border-t border-slate-100">
+            <div className="flex items-center justify-between pt-3 border-t border-slate-100 gap-2">
               <span className="text-xs text-green-600 flex items-center gap-1">
                 <CheckCircle className="h-3 w-3" /> {rb.enabled ? 'Enabled' : 'Disabled'}
               </span>
-              <button
-                onClick={() => handleExecute(rb)}
-                className="text-xs bg-slate-900 text-white px-3 py-1 rounded hover:bg-slate-800"
-              >
-                Execute Run
-              </button>
+              <div className="flex gap-2">
+                <button
+                  onClick={() => openRunner(rb)}
+                  className="text-xs border border-slate-300 px-2.5 py-1 rounded hover:bg-slate-50"
+                >
+                  Params
+                </button>
+                <button
+                  onClick={() => handleExecute(rb)}
+                  className="text-xs bg-slate-900 text-white px-3 py-1 rounded hover:bg-slate-800"
+                >
+                  Execute
+                </button>
+              </div>
             </div>
           </div>
         ))}
       </div>
+
+      {selectedRb && (
+        <div className="mb-6 p-4 border border-blue-200 bg-blue-50/40 rounded-lg">
+          <h3 className="text-sm font-semibold text-slate-800 mb-3">
+            Configure Parameters — {selectedRb.name}
+          </h3>
+          <div className="grid gap-3 md:grid-cols-3 mb-3">
+            {selectedRb.parameters.map((p) => (
+              <label key={p.name} className="text-xs text-slate-700 flex flex-col gap-1">
+                <span>{p.name} <span className="text-slate-400">({p.type})</span></span>
+                <input
+                  value={paramValues[p.name] ?? ''}
+                  onChange={(e) => setParamValues({ ...paramValues, [p.name]: e.target.value })}
+                  className="border border-slate-300 rounded px-2 py-1 text-xs bg-white"
+                />
+              </label>
+            ))}
+          </div>
+          <div className="flex gap-2">
+            <button
+              onClick={() => handleExecute(selectedRb, paramValues)}
+              className="text-xs bg-blue-600 text-white px-3 py-1.5 rounded hover:bg-blue-700"
+            >
+              Submit Run
+            </button>
+            <button
+              onClick={() => setSelectedRb(null)}
+              className="text-xs border border-slate-300 bg-white px-3 py-1.5 rounded hover:bg-slate-50"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
 
       {runs.length > 0 && (
         <div className="mb-6 border border-slate-200 rounded-lg p-4">
@@ -172,11 +262,11 @@ function RunbookDashboard({ tenantId = 'default' }: RunbookDashboardProps) {
 
       {auditEntries.length > 0 && (
         <div className="mb-6 p-4 bg-slate-50 border border-slate-200 rounded-lg">
-          <h3 className="text-xs font-semibold text-slate-700 mb-2">Audit Trail</h3>
+          <h3 className="text-xs font-semibold text-slate-700 mb-2">Tamper-Evident Audit Trail</h3>
           <div className="space-y-1 font-mono text-[11px] text-slate-600">
             {auditEntries.map((e, idx) => (
               <div key={idx}>
-                [{e.event}] actor={e.actor} run={e.run_id}
+                [{e.event}] actor={e.actor} run={e.run_id} {e.hash ? `hash=${e.hash.slice(0, 12)}…` : ''}
               </div>
             ))}
           </div>
@@ -188,7 +278,7 @@ function RunbookDashboard({ tenantId = 'default' }: RunbookDashboardProps) {
           <Shield className="h-4 w-4" /> Safety Guarantees
         </h3>
         <p className="text-sm text-blue-700 mt-1">
-          Every runbook execution passes preflight checks (signature verification, RBAC, allow-listed actions, rate limiting, and change freeze), approval gates for high/critical risks, and automatic newest-first rollback on step failure.
+          Every runbook execution passes preflight checks (cryptographic signature verification, RBAC, allow-listed actions, rate limiting, and change freeze), approval gates for high/critical risks, hash-chained audit logging, and automatic newest-first rollback on step failure.
         </p>
       </div>
     </div>

@@ -24,6 +24,17 @@ export interface ServiceViewResponse {
   blastRadius?: string[];
 }
 
+export interface AlertDetail {
+  alert_id: string;
+  ci_id: string;
+  check_name: string;
+  severity: string;
+  state: string;
+  summary: string;
+  flapping?: boolean;
+  flap_count?: number;
+}
+
 export interface AlertGroup {
   group_id: string;
   tenant_id: string;
@@ -34,7 +45,26 @@ export interface AlertGroup {
   raw_event_count?: number;
   opened_at: string;
   last_activity_at?: string;
-  alerts?: Record<string, { alert_id: string; ci_id: string; check_name: string; severity: string; state: string; summary: string }>;
+  alerts?: Record<string, AlertDetail>;
+}
+
+export interface UnboundAlert {
+  alert_id: string;
+  tenant_id: string;
+  node?: string;
+  check_name: string;
+  severity: string;
+  summary: string;
+  first_seen_at: string;
+}
+
+export interface MaintenanceWindowInfo {
+  window_id: string;
+  tenant_id: string;
+  ci_id: string;
+  reason?: string;
+  starts_at: string;
+  ends_at: string;
 }
 
 export interface RunbookInfo {
@@ -70,11 +100,19 @@ export interface AuditEntryInfo {
   actor: string;
   event: string;
   detail?: Record<string, unknown>;
+  prev_hash?: string;
+  hash?: string;
+}
+
+export interface AuditVerifyResult {
+  valid: boolean;
+  checked: number;
+  brokenAt?: number;
 }
 
 class ApiService {
-  private pipelineUrl = process.env.REACT_APP_PIPELINE_URL ?? '';
-  private orchestratorUrl = process.env.REACT_APP_ORCHESTRATOR_URL ?? 'http://localhost:8081';
+  public readonly pipelineUrl = process.env.REACT_APP_PIPELINE_URL ?? '';
+  public readonly orchestratorUrl = process.env.REACT_APP_ORCHESTRATOR_URL ?? 'http://localhost:8081';
 
   private headers(tenantId: string): Record<string, string> {
     return {
@@ -97,6 +135,17 @@ class ApiService {
       check(`${this.orchestratorUrl}/v1/health`),
     ]);
     return { pipeline, orchestrator };
+  }
+
+  async listServices(tenantId = 'default'): Promise<string[]> {
+    try {
+      const res = await fetch(`${this.orchestratorUrl}/v1/services`, { headers: this.headers(tenantId) });
+      if (!res.ok) throw new Error();
+      const data = (await res.json()) as { services?: string[] };
+      return data.services && data.services.length > 0 ? data.services : ['checkout'];
+    } catch {
+      return ['checkout'];
+    }
   }
 
   async getView(serviceId: string, tenantId = 'default'): Promise<ServiceViewResponse> {
@@ -156,26 +205,105 @@ class ApiService {
       const data = (await res.json()) as AlertGroup[] | null;
       return data ?? [];
     } catch {
-      return [
-        {
-          group_id: 'g-1092',
-          tenant_id: tenantId,
-          status: 'open',
-          root_cause: { ci_id: 'db-orders', score: 0.92 },
-          alert_count: 5,
-          raw_event_count: 42,
-          opened_at: new Date(Date.now() - 300_000).toISOString(),
-        },
-        {
-          group_id: 'g-1093',
-          tenant_id: tenantId,
-          status: 'open',
-          root_cause: { ci_id: 'host-batch9', score: 0.65 },
-          alert_count: 1,
-          raw_event_count: 3,
-          opened_at: new Date(Date.now() - 60_000).toISOString(),
-        },
-      ];
+      return [];
+    }
+  }
+
+  async submitRCAFeedback(
+    tenantId: string,
+    groupId: string,
+    actualCi: string,
+    accurate: boolean,
+    actor = 'sre-ui',
+  ): Promise<void> {
+    const res = await fetch(`${this.pipelineUrl}/v1/groups/${encodeURIComponent(groupId)}/rca-feedback`, {
+      method: 'POST',
+      headers: this.headers(tenantId),
+      body: JSON.stringify({ actual_ci: actualCi, accurate, actor }),
+    });
+    if (!res.ok) throw new Error('failed to submit RCA feedback');
+  }
+
+  async getUnboundAlerts(tenantId = 'default'): Promise<UnboundAlert[]> {
+    try {
+      const res = await fetch(`${this.pipelineUrl}/v1/unbound-alerts`, { headers: this.headers(tenantId) });
+      if (!res.ok) return [];
+      return (await res.json()) as UnboundAlert[];
+    } catch {
+      return [];
+    }
+  }
+
+  async bindUnboundAlert(tenantId: string, alertId: string, ciId: string): Promise<void> {
+    const res = await fetch(`${this.pipelineUrl}/v1/unbound-alerts/${encodeURIComponent(alertId)}/bind`, {
+      method: 'POST',
+      headers: this.headers(tenantId),
+      body: JSON.stringify({ ci_id: ciId }),
+    });
+    if (!res.ok) throw new Error('failed to bind alert');
+  }
+
+  async getMaintenanceWindows(tenantId = 'default'): Promise<MaintenanceWindowInfo[]> {
+    try {
+      const res = await fetch(`${this.pipelineUrl}/v1/maintenance`, { headers: this.headers(tenantId) });
+      if (!res.ok) return [];
+      return (await res.json()) as MaintenanceWindowInfo[];
+    } catch {
+      return [];
+    }
+  }
+
+  async createMaintenanceWindow(tenantId: string, ciId: string, reason: string): Promise<void> {
+    const res = await fetch(`${this.pipelineUrl}/v1/maintenance`, {
+      method: 'POST',
+      headers: this.headers(tenantId),
+      body: JSON.stringify({ ci_id: ciId, reason }),
+    });
+    if (!res.ok) throw new Error('failed to create maintenance window');
+  }
+
+  async deleteMaintenanceWindow(tenantId: string, windowId: string): Promise<void> {
+    const res = await fetch(`${this.pipelineUrl}/v1/maintenance/${encodeURIComponent(windowId)}`, {
+      method: 'DELETE',
+      headers: this.headers(tenantId),
+    });
+    if (!res.ok) throw new Error('failed to delete maintenance window');
+  }
+
+  async getChangeFreezes(tenantId = 'default'): Promise<string[]> {
+    try {
+      const res = await fetch(`${this.orchestratorUrl}/v1/change-freezes`, { headers: this.headers(tenantId) });
+      if (!res.ok) return [];
+      const data = (await res.json()) as { frozen_cis?: string[] };
+      return data.frozen_cis ?? [];
+    } catch {
+      return [];
+    }
+  }
+
+  async setChangeFreeze(tenantId: string, ciId: string, frozen: boolean): Promise<void> {
+    const res = await fetch(`${this.orchestratorUrl}/v1/change-freezes`, {
+      method: 'POST',
+      headers: this.headers(tenantId),
+      body: JSON.stringify({ ci_id: ciId, frozen }),
+    });
+    if (!res.ok) throw new Error('failed to update change freeze');
+  }
+
+  async ingestSourcePayload(
+    tenantId: string,
+    source: 'events' | 'alertmanager' | 'datadog' | 'cloudwatch',
+    payload: unknown,
+  ): Promise<void> {
+    const path = source === 'events' ? '/v1/events' : `/v1/ingest/${source}`;
+    const res = await fetch(`${this.pipelineUrl}${path}`, {
+      method: 'POST',
+      headers: this.headers(tenantId),
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const text = await res.text();
+      throw new Error(text || 'ingest failed');
     }
   }
 
@@ -187,11 +315,7 @@ class ApiService {
       if (!res.ok) throw new Error('failed to fetch runbooks');
       return (await res.json()) as RunbookInfo[];
     } catch {
-      return [
-        { id: 'rb1', name: 'restart-deployment', version: 7, risk: 'medium', enabled: true, parameters: [{ name: 'namespace', type: 'k8s_name' }, { name: 'deployment', type: 'k8s_name' }] },
-        { id: 'rb2', name: 'db-failover', version: 3, risk: 'critical', enabled: true, parameters: [{ name: 'cluster', type: 'k8s_name' }] },
-        { id: 'rb3', name: 'flush-cache', version: 2, risk: 'low', enabled: true, parameters: [{ name: 'cache', type: 'k8s_name' }] },
-      ];
+      return [];
     }
   }
 
@@ -252,6 +376,16 @@ class ApiService {
     });
     if (!res.ok) return [];
     return (await res.json()) as AuditEntryInfo[];
+  }
+
+  async verifyAuditChain(tenantId = 'default'): Promise<AuditVerifyResult | null> {
+    try {
+      const res = await fetch(`${this.orchestratorUrl}/v1/audit/verify`, { headers: this.headers(tenantId) });
+      if (!res.ok) return null;
+      return (await res.json()) as AuditVerifyResult;
+    } catch {
+      return null;
+    }
   }
 }
 

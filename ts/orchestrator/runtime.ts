@@ -1,7 +1,7 @@
 // ts/orchestrator/runtime.ts - Runtime implementations for the orchestrator.
-// Supports both deterministic in-memory unit tests and asynchronous HTTP
-// approval flows with shared rate-limit history, RBAC principals, change
-// freezes, HMAC signature verification, and append-only audit logging.
+// Supports deterministic unit tests, asynchronous HTTP approvals, HMAC & Ed25519
+// runbook signatures, hash-chained durable audit logs, pluggable action
+// executors, and notifications.
 
 import * as crypto from 'crypto';
 import {
@@ -14,6 +14,8 @@ import {
   ActionCall,
   AuditEntry,
 } from './orchestrator';
+import { DurableStore, ChainedAuditEntry } from './durable-store';
+import { ActionExecutorRegistry, ExecutorConfig } from './executors';
 
 export interface FakeRuntimeOptions {
   decisions?: Decision[];
@@ -24,14 +26,16 @@ export interface FakeRuntimeOptions {
   allowListedActions?: string[];
   signatureValid?: boolean;
   signingSecret?: string;
+  ed25519PublicKey?: string;
   changeFreeze?: boolean;
-  /** When true, waitForDecision waits asynchronously for queueDecisionForRun() up to timeoutMs. */
   asyncApprovals?: boolean;
   useWallClock?: boolean;
+  dataDir?: string;
+  executorConfig?: ExecutorConfig;
 }
 
-export function signRunbook(rb: Omit<Runbook, 'signature'>, secret: string): string {
-  const payload = JSON.stringify({
+function canonicalRunbookPayload(rb: Omit<Runbook, 'signature'>): string {
+  return JSON.stringify({
     id: rb.id,
     name: rb.name,
     version: rb.version,
@@ -41,7 +45,25 @@ export function signRunbook(rb: Omit<Runbook, 'signature'>, secret: string): str
     maxRunsPerCiPerHour: rb.maxRunsPerCiPerHour,
     steps: rb.steps,
   });
-  return crypto.createHmac('sha256', secret).update(payload).digest('hex');
+}
+
+export function signRunbook(rb: Omit<Runbook, 'signature'>, secret: string): string {
+  return crypto.createHmac('sha256', secret).update(canonicalRunbookPayload(rb)).digest('hex');
+}
+
+export function signRunbookEd25519(rb: Omit<Runbook, 'signature'>, privateKeyPem: string): string {
+  const sig = crypto.sign(null, Buffer.from(canonicalRunbookPayload(rb)), privateKeyPem);
+  return 'ed25519:' + sig.toString('base64');
+}
+
+export function verifyRunbookEd25519(rb: Runbook, publicKeyPem: string): boolean {
+  if (!rb.signature.startsWith('ed25519:')) return false;
+  try {
+    const sig = Buffer.from(rb.signature.slice('ed25519:'.length), 'base64');
+    return crypto.verify(null, Buffer.from(canonicalRunbookPayload(rb)), publicKeyPem, sig);
+  } catch {
+    return false;
+  }
 }
 
 export class InMemoryRuntime implements Runtime {
@@ -56,12 +78,14 @@ export class InMemoryRuntime implements Runtime {
   private defaultAllowListed: Set<string>;
   private signatureValid: boolean;
   private signingSecret?: string;
+  private ed25519PublicKey?: string;
   private changeFreeze: boolean;
   private frozenCIs: Set<string> = new Set();
   private recentCountOverride?: number;
   private runHistory: Map<string, number[]> = new Map();
   private failKeys: string[] = [];
-  public readonly log: AuditEntry[] = [];
+  public readonly store: DurableStore;
+  public readonly executors: ActionExecutorRegistry;
   public readonly calls: { key: string; call: ActionCall }[] = [];
 
   constructor(opts: FakeRuntimeOptions = {}) {
@@ -88,12 +112,20 @@ export class InMemoryRuntime implements Runtime {
       'service.undrain',
       'cache.flush',
       'db.failover_verify',
+      'http.webhook',
     ]);
     this.signatureValid = opts.signatureValid ?? true;
     this.signingSecret = opts.signingSecret;
+    this.ed25519PublicKey = opts.ed25519PublicKey;
     this.changeFreeze = opts.changeFreeze ?? false;
     this.recentCountOverride = opts.recent;
     this.failKeys = opts.fail ?? [];
+    this.store = new DurableStore(opts.dataDir);
+    this.executors = new ActionExecutorRegistry(opts.executorConfig);
+  }
+
+  get log(): ChainedAuditEntry[] {
+    return this.store.auditLog;
   }
 
   now(): number {
@@ -101,10 +133,16 @@ export class InMemoryRuntime implements Runtime {
   }
 
   async verifySignature(rb: Runbook): Promise<boolean> {
+    if (this.ed25519PublicKey && rb.signature.startsWith('ed25519:')) {
+      return verifyRunbookEd25519(rb, this.ed25519PublicKey);
+    }
     if (this.signingSecret) {
       const expected = signRunbook(rb, this.signingSecret);
       if (rb.signature.length !== expected.length) return false;
       return crypto.timingSafeEqual(Buffer.from(rb.signature), Buffer.from(expected));
+    }
+    if (this.ed25519PublicKey) {
+      return verifyRunbookEd25519(rb, this.ed25519PublicKey);
     }
     return this.signatureValid && rb.signature.trim().length > 0;
   }
@@ -141,6 +179,20 @@ export class InMemoryRuntime implements Runtime {
     this.runHistory.set(key, list);
   }
 
+  exportRunHistory(): Record<string, number[]> {
+    const out: Record<string, number[]> = {};
+    for (const [k, v] of this.runHistory.entries()) {
+      out[k] = [...v];
+    }
+    return out;
+  }
+
+  importRunHistory(hist: Record<string, number[]>): void {
+    for (const [k, v] of Object.entries(hist ?? {})) {
+      this.runHistory.set(k, [...v]);
+    }
+  }
+
   async inChangeFreeze(tenantId: string, ciId: string): Promise<boolean> {
     return this.changeFreeze || this.frozenCIs.has(`${tenantId}:${ciId}`);
   }
@@ -151,8 +203,41 @@ export class InMemoryRuntime implements Runtime {
     else this.frozenCIs.delete(key);
   }
 
+  listChangeFreezes(tenantId?: string): string[] {
+    const out: string[] = [];
+    for (const key of this.frozenCIs) {
+      const idx = key.indexOf(':');
+      const t = key.slice(0, idx);
+      const ci = key.slice(idx + 1);
+      if (!tenantId || t === tenantId) {
+        out.push(ci);
+      }
+    }
+    return out;
+  }
+
+  exportAllFreezes(): string[] {
+    return Array.from(this.frozenCIs);
+  }
+
+  importAllFreezes(keys: string[]): void {
+    for (const k of keys ?? []) {
+      this.frozenCIs.add(k);
+    }
+  }
+
   registerPrincipal(p: Principal): void {
     this.people.set(`${p.tenantId}:${p.id}`, p);
+  }
+
+  listPrincipals(tenantId?: string): Principal[] {
+    const out: Principal[] = [];
+    for (const p of this.people.values()) {
+      if (!tenantId || p.tenantId === tenantId) {
+        out.push({ ...p, roles: [...p.roles] });
+      }
+    }
+    return out;
   }
 
   async lookupPrincipal(tenantId: string, id: string): Promise<Principal | null> {
@@ -164,8 +249,16 @@ export class InMemoryRuntime implements Runtime {
     return null;
   }
 
-  async requestApproval(req: RunRequest, _approverRoles: string[], _deadline: number): Promise<void> {
+  async requestApproval(req: RunRequest, approverRoles: string[], deadline: number): Promise<void> {
     this.recordRunExecution(req.tenantId, req.runbook.id, req.targetCi.id);
+    await this.executors.notify('approval.requested', {
+      tenantId: req.tenantId,
+      runId: req.runId,
+      runbookId: req.runbook.id,
+      targetCi: req.targetCi,
+      approverRoles,
+      deadline,
+    });
   }
 
   async waitForDecision(runId: string, timeoutMs: number): Promise<Decision | null> {
@@ -198,24 +291,31 @@ export class InMemoryRuntime implements Runtime {
     runId: string,
     key: string,
     call: ActionCall,
-    _timeoutMs: number,
+    timeoutMs: number,
   ): Promise<StepResult> {
-    // Record execution for rate limiting on the first step if not already recorded during approval
-    if (!key.endsWith(':rollback') && this.calls.filter((c) => c.key === key).length === 0) {
-      // Rate limit tracking happens cleanly via recordRunExecution in submit/requestApproval
-    }
     this.calls.push({ key, call });
     if (this.failKeys.includes(key)) {
       return { ok: false, error: 'boom' };
     }
-    return { ok: true, outputRef: `out:${tenantId}:${runId}:${key}` };
+    return this.executors.execute(tenantId, runId, key, call, timeoutMs);
   }
 
   async audit(entry: AuditEntry): Promise<void> {
-    this.log.push(entry);
+    this.store.appendAudit(entry);
+    if (entry.event === 'run.failed' || entry.event === 'run.rollback_failed') {
+      await this.executors.notify(entry.event, {
+        tenantId: entry.tenantId,
+        runId: entry.runId,
+        actor: entry.actor,
+        detail: entry.detail,
+      });
+    }
   }
 
-  // Control & test helpers
+  verifyAuditChain() {
+    return this.store.verifyAudit();
+  }
+
   setClock(t: number) { this.clock = t; }
   advance(ms: number) { this.clock += ms; }
   queueDecision(d: Decision) { this.decisions.push(d); }

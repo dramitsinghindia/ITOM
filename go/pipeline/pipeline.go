@@ -218,6 +218,7 @@ type Alert struct {
 	TenantID     string     `json:"tenant_id"`
 	Fingerprint  string     `json:"fingerprint"`
 	CIID         string     `json:"ci_id"`
+	Node         string     `json:"node,omitempty"`
 	CheckName    string     `json:"check_name"`
 	EventClass   string     `json:"event_class"`
 	Severity     Severity   `json:"severity"`
@@ -225,6 +226,8 @@ type Alert struct {
 	FirstSeen    time.Time  `json:"first_seen_at"`
 	LastSeen     time.Time  `json:"last_seen_at"`
 	EventCount   int64      `json:"event_count"`
+	Flapping     bool       `json:"flapping,omitempty"`
+	FlapCount    int        `json:"flap_count,omitempty"`
 	SuppressedBy string     `json:"suppressed_by,omitempty"`
 	Summary      string     `json:"summary"`
 }
@@ -238,11 +241,12 @@ type DedupStore interface {
 }
 
 type Deduper struct {
-	Store       DedupStore
-	Maintenance MaintenanceChecker
-	Producer    Producer
+	Store         DedupStore
+	Maintenance   MaintenanceChecker
+	Producer      Producer
 	// StaleAfter expires an alert whose source stopped sending without a clear.
-	StaleAfter time.Duration
+	StaleAfter    time.Duration
+	FlapThreshold int
 }
 
 // Handle processes one normalized event. It emits downstream only when the
@@ -276,7 +280,7 @@ func (d *Deduper) Handle(ctx context.Context, e *Event) (emitted bool, err error
 
 	if !found {
 		a := &Alert{
-			AlertID: newID(), TenantID: e.TenantID, Fingerprint: e.Fingerprint, CIID: e.CIID,
+			AlertID: newID(), TenantID: e.TenantID, Fingerprint: e.Fingerprint, CIID: e.CIID, Node: e.Node,
 			CheckName: e.CheckName, EventClass: e.EventClass, Severity: e.Severity, State: state,
 			FirstSeen: e.ObservedAt, LastSeen: e.ObservedAt, EventCount: 1,
 			SuppressedBy: windowID, Summary: e.Summary,
@@ -288,6 +292,15 @@ func (d *Deduper) Handle(ctx context.Context, e *Event) (emitted bool, err error
 	}
 
 	changed := cur.Severity != e.Severity || cur.State != state
+	if changed {
+		cur.FlapCount++
+		if d.FlapThreshold > 0 && cur.FlapCount >= d.FlapThreshold {
+			cur.Flapping = true
+		}
+	}
+	if cur.Node == "" {
+		cur.Node = e.Node
+	}
 	cur.EventCount++
 	if e.ObservedAt.After(cur.LastSeen) {
 		cur.LastSeen = e.ObservedAt
@@ -311,17 +324,18 @@ func (d *Deduper) emit(ctx context.Context, a *Alert) error {
 // ---------- Correlation and root cause scoring ----------
 
 type CorrelatorConfig struct {
-	Window     time.Duration // an alert joins a group active within this window
-	MaxHops    int           // dependency distance that still counts as related
-	MaxGroup   int           // safety cap on group size
-	ChangeLook time.Duration // how far back a change counts as a suspect
+	Window      time.Duration // an alert joins a group active within this window
+	MaxGroupAge time.Duration // maximum lifetime of an open group before auto-close
+	MaxHops     int           // dependency distance that still counts as related
+	MaxGroup    int           // safety cap on group size
+	ChangeLook  time.Duration // how far back a change counts as a suspect
 	// Feature weights; they must sum to 1.
 	WCoverage, WEarliness, WSeverity, WClass, WChange float64
 }
 
 func DefaultCorrelatorConfig() CorrelatorConfig {
 	return CorrelatorConfig{
-		Window: 5 * time.Minute, MaxHops: 3, MaxGroup: 2000, ChangeLook: time.Hour,
+		Window: 5 * time.Minute, MaxGroupAge: 24 * time.Hour, MaxHops: 3, MaxGroup: 2000, ChangeLook: time.Hour,
 		WCoverage: 0.40, WEarliness: 0.25, WSeverity: 0.15, WClass: 0.10, WChange: 0.10,
 	}
 }
@@ -355,12 +369,20 @@ type Correlator struct {
 	Changes  ChangeLookup
 	Producer Producer
 
-	mu     sync.Mutex
-	groups map[string][]*Group // tenant -> open groups
+	mu            sync.Mutex
+	groups        map[string][]*Group // tenant -> open groups
+	tenantWeights map[string]CorrelatorConfig
 }
 
 func NewCorrelator(cfg CorrelatorConfig, t Topology, c ChangeLookup, p Producer) *Correlator {
-	return &Correlator{Cfg: cfg, Topo: t, Changes: c, Producer: p, groups: map[string][]*Group{}}
+	return &Correlator{
+		Cfg:           cfg,
+		Topo:          t,
+		Changes:       c,
+		Producer:      p,
+		groups:        map[string][]*Group{},
+		tenantWeights: map[string]CorrelatorConfig{},
+	}
 }
 
 // Handle places one deduplicated alert into a correlation group, rescores the
@@ -510,6 +532,10 @@ func (c *Correlator) score(ctx context.Context, g *Group) {
 	if span < time.Second {
 		span = time.Second
 	}
+	cfg := c.Cfg
+	if tw, ok := c.tenantWeights[g.TenantID]; ok {
+		cfg = tw
+	}
 	out := make([]RCACandidate, 0, len(byCI))
 	for ci, x := range byCI {
 		dependents := 0
@@ -532,13 +558,13 @@ func (c *Correlator) score(ctx context.Context, g *Group) {
 			earliness = 1
 		}
 		change := 0.0
-		if c.Changes != nil && c.Changes.RecentChange(ctx, g.TenantID, ci, g.OpenedAt.Add(-c.Cfg.ChangeLook)) {
+		if c.Changes != nil && c.Changes.RecentChange(ctx, g.TenantID, ci, g.OpenedAt.Add(-cfg.ChangeLook)) {
 			change = 1
 		}
 		f := map[string]float64{"coverage": coverage, "earliness": earliness,
 			"severity": x.sev, "class": x.class, "change": change}
-		s := c.Cfg.WCoverage*coverage + c.Cfg.WEarliness*earliness +
-			c.Cfg.WSeverity*x.sev + c.Cfg.WClass*x.class + c.Cfg.WChange*change
+		s := cfg.WCoverage*coverage + cfg.WEarliness*earliness +
+			cfg.WSeverity*x.sev + cfg.WClass*x.class + cfg.WChange*change
 		out = append(out, RCACandidate{CIID: ci, Score: round3(s), Features: f, AlertCount: x.n})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -585,6 +611,67 @@ func (c *Correlator) resolve(ctx context.Context, a *Alert) (*Group, error) {
 func (c *Correlator) publish(ctx context.Context, g *Group) error {
 	payload, _ := json.Marshal(g)
 	return c.Producer.Produce(ctx, TopicCorrelated, g.TenantID+"|"+g.GroupID, payload)
+}
+
+// ExpireStale closes open groups that exceeded MaxGroupAge or inactivity TTL,
+// publishing their final resolved state.
+func (c *Correlator) ExpireStale(ctx context.Context, now time.Time, idleAfter time.Duration) ([]*Group, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var closed []*Group
+	for tenant, list := range c.groups {
+		kept := list[:0]
+		for _, g := range list {
+			ageExceeded := c.Cfg.MaxGroupAge > 0 && now.Sub(g.OpenedAt) >= c.Cfg.MaxGroupAge
+			idleExceeded := idleAfter > 0 && now.Sub(g.LastActivity) >= idleAfter
+			if ageExceeded || idleExceeded {
+				g.Status = "resolved"
+				closed = append(closed, g)
+				continue
+			}
+			kept = append(kept, g)
+		}
+		c.groups[tenant] = kept
+	}
+	for _, g := range closed {
+		if err := c.publish(ctx, g); err != nil {
+			return closed, err
+		}
+	}
+	return closed, nil
+}
+
+// TuneWeights adjusts a tenant's RCA feature weights based on SRE feedback.
+func (c *Correlator) TuneWeights(tenantID string, accurate bool, predictedFeatures, actualFeatures map[string]float64) {
+	if accurate || len(actualFeatures) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cfg, ok := c.tenantWeights[tenantID]
+	if !ok {
+		cfg = c.Cfg
+	}
+	step := 0.02
+	bump := func(name string, w *float64) {
+		if actualFeatures[name] > predictedFeatures[name] {
+			*w += step
+		}
+	}
+	bump("coverage", &cfg.WCoverage)
+	bump("earliness", &cfg.WEarliness)
+	bump("severity", &cfg.WSeverity)
+	bump("class", &cfg.WClass)
+	bump("change", &cfg.WChange)
+	sum := cfg.WCoverage + cfg.WEarliness + cfg.WSeverity + cfg.WClass + cfg.WChange
+	if sum > 0 {
+		cfg.WCoverage /= sum
+		cfg.WEarliness /= sum
+		cfg.WSeverity /= sum
+		cfg.WClass /= sum
+		cfg.WChange /= sum
+	}
+	c.tenantWeights[tenantID] = cfg
 }
 
 func round3(f float64) float64 { return float64(int(f*1000+0.5)) / 1000 }

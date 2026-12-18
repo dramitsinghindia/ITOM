@@ -13,6 +13,78 @@ security:
   - BearerAuth: []
   - TenantHeader: []
 paths:
+  /v1/ingest/alertmanager:
+    post:
+      summary: Ingest Prometheus Alertmanager webhook payload
+      responses:
+        '202':
+          description: Events normalized and accepted
+  /v1/ingest/datadog:
+    post:
+      summary: Ingest Datadog monitor webhook payload
+      responses:
+        '202':
+          description: Events normalized and accepted
+  /v1/ingest/cloudwatch:
+    post:
+      summary: Ingest AWS CloudWatch Alarm webhook payload
+      responses:
+        '202':
+          description: Events normalized and accepted
+  /v1/unbound-alerts:
+    get:
+      summary: List alerts with unresolved CI bindings
+      responses:
+        '200':
+          description: Unbound alerts
+  /v1/unbound-alerts/{alertId}/bind:
+    post:
+      summary: Bind an unbound alert to a CMDB CI and correlate it
+      parameters:
+        - name: alertId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Bound and correlated
+  /v1/maintenance:
+    get:
+      summary: List maintenance windows for the tenant
+      responses:
+        '200':
+          description: Maintenance windows
+    post:
+      summary: Create a maintenance window for a CI
+      responses:
+        '201':
+          description: Created
+  /v1/groups/{groupId}/rca-feedback:
+    post:
+      summary: Submit SRE feedback on RCA prediction accuracy
+      parameters:
+        - name: groupId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '201':
+          description: Feedback recorded
+  /v1/stream:
+    get:
+      summary: Server-Sent Events (SSE) live stream of incidents/runs/service-map updates
+      responses:
+        '200':
+          description: Event stream
+  /metrics:
+    get:
+      summary: Prometheus metrics exposition endpoint
+      security: []
+      responses:
+        '200':
+          description: Prometheus text metrics
   /v1/events:
     post:
       summary: Ingest CEM event batch
@@ -169,6 +241,34 @@ paths:
       responses:
         '200':
           description: Decision accepted
+  /v1/audit/verify:
+    get:
+      summary: Verify cryptographic SHA-256 hash chain of the audit log
+      responses:
+        '200':
+          description: Audit chain integrity report
+  /v1/change-freezes:
+    get:
+      summary: List frozen CIs for the tenant
+      responses:
+        '200':
+          description: Frozen CIs
+    post:
+      summary: Freeze or unfreeze a CI
+      responses:
+        '200':
+          description: Updated
+  /v1/principals:
+    get:
+      summary: List RBAC principals for the tenant
+      responses:
+        '200':
+          description: Principals
+    post:
+      summary: Register or update an RBAC principal
+      responses:
+        '201':
+          description: Created
   /v1/audit:
     get:
       summary: Get audit log

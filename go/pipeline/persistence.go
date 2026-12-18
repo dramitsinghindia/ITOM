@@ -1,17 +1,46 @@
 // Package pipeline holds the alert pipeline core: ingestion, fingerprinting,
 // deduplication and topology-aware correlation.
 //
-// This file provides an in-memory persistence layer for alert groups, runbook
-// runs, and audit entries. It is intended for local demos and tests; swap in
-// a real database (Postgres, Redis, etc.) for production.
+// This file defines the durable persistence interfaces (GroupStore) and provides
+// a concurrency-safe in-memory + optional JSON-snapshot persistence layer.
 
 package pipeline
 
 import (
 	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 )
+
+// GroupStore is the persistence interface for correlation groups, unbound
+// alerts, and RCA feedback. Implemented by MemPersistence and RedisPersistence.
+type GroupStore interface {
+	StoreGroup(ctx context.Context, g *Group) error
+	GetGroup(ctx context.Context, groupID string) (*StoredGroup, bool, error)
+	ListGroups(ctx context.Context, tenantID string) ([]*StoredGroup, error)
+	GroupsCount(ctx context.Context) int
+
+	RecordUnbound(ctx context.Context, a *Alert) error
+	ListUnbound(ctx context.Context, tenantID string) ([]*Alert, error)
+	DeleteUnbound(ctx context.Context, tenantID, alertID string) (*Alert, bool, error)
+
+	RecordRCAFeedback(ctx context.Context, fb *RCAFeedback) error
+	ListRCAFeedback(ctx context.Context, tenantID string) ([]*RCAFeedback, error)
+}
+
+// RCAFeedback records SRE validation of a group's root-cause prediction.
+type RCAFeedback struct {
+	GroupID     string    `json:"group_id"`
+	TenantID    string    `json:"tenant_id"`
+	PredictedCI string    `json:"predicted_ci"`
+	ActualCI    string    `json:"actual_ci"`
+	Accurate    bool      `json:"accurate"`
+	Actor       string    `json:"actor"`
+	At          time.Time `json:"at"`
+}
 
 // StoredGroup is a persisted view of a correlation group.
 type StoredGroup struct {
@@ -52,25 +81,99 @@ type StoredAuditEntry struct {
 	Detail   map[string]interface{} `json:"detail,omitempty"`
 }
 
-// MemPersistence is an in-memory implementation of alert group, run, and audit
-// persistence. All methods are safe for concurrent use.
+// MemPersistence is an in-memory (optionally disk-snapshotted) implementation of
+// alert group, unbound alert, RCA feedback, run, and audit persistence.
 type MemPersistence struct {
-	mu          sync.RWMutex
-	groups      map[string]*StoredGroup // groupID -> group
-	runs        map[string]*StoredRun   // runID -> run
-	audit       []*StoredAuditEntry
-	byTenant    map[string][]string // tenantID -> groupIDs
-	byTenantRun map[string][]string // tenantID -> runIDs
+	mu           sync.RWMutex
+	snapshotPath string
+	groups       map[string]*StoredGroup
+	unbound      map[string]*Alert // alertID -> unbound alert
+	feedback     []*RCAFeedback
+	runs         map[string]*StoredRun
+	audit        []*StoredAuditEntry
+	byTenant     map[string][]string
+	byTenantRun  map[string][]string
 }
 
 func NewMemPersistence() *MemPersistence {
 	return &MemPersistence{
 		groups:      map[string]*StoredGroup{},
+		unbound:     map[string]*Alert{},
+		feedback:    []*RCAFeedback{},
 		runs:        map[string]*StoredRun{},
 		audit:       []*StoredAuditEntry{},
 		byTenant:    map[string][]string{},
 		byTenantRun: map[string][]string{},
 	}
+}
+
+// NewFileBackedPersistence creates a MemPersistence that persists snapshots to
+// snapshotPath and reloads existing state if present.
+func NewFileBackedPersistence(snapshotPath string) (*MemPersistence, error) {
+	p := NewMemPersistence()
+	p.snapshotPath = snapshotPath
+	if err := p.loadSnapshot(); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+type persistenceSnapshot struct {
+	Groups   map[string]*StoredGroup `json:"groups"`
+	Unbound  map[string]*Alert       `json:"unbound"`
+	Feedback []*RCAFeedback          `json:"feedback"`
+}
+
+func (p *MemPersistence) saveSnapshotLocked() {
+	if p.snapshotPath == "" {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(p.snapshotPath), 0o755); err != nil {
+		return
+	}
+	snap := persistenceSnapshot{
+		Groups:   p.groups,
+		Unbound:  p.unbound,
+		Feedback: p.feedback,
+	}
+	data, err := json.Marshal(snap)
+	if err != nil {
+		return
+	}
+	tmp := p.snapshotPath + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err == nil {
+		_ = os.Rename(tmp, p.snapshotPath)
+	}
+}
+
+func (p *MemPersistence) loadSnapshot() error {
+	if p.snapshotPath == "" {
+		return nil
+	}
+	data, err := os.ReadFile(p.snapshotPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	var snap persistenceSnapshot
+	if err := json.Unmarshal(data, &snap); err != nil {
+		return err
+	}
+	if snap.Groups != nil {
+		p.groups = snap.Groups
+		for id, g := range p.groups {
+			p.byTenant[g.TenantID] = appendUnique(p.byTenant[g.TenantID], id)
+		}
+	}
+	if snap.Unbound != nil {
+		p.unbound = snap.Unbound
+	}
+	if snap.Feedback != nil {
+		p.feedback = snap.Feedback
+	}
+	return nil
 }
 
 func cloneCandidate(c RCACandidate) RCACandidate {
@@ -143,6 +246,7 @@ func (p *MemPersistence) StoreGroup(_ context.Context, g *Group) error {
 	}
 	p.groups[g.GroupID] = sg
 	p.byTenant[g.TenantID] = appendUnique(p.byTenant[g.TenantID], g.GroupID)
+	p.saveSnapshotLocked()
 	return nil
 }
 
@@ -168,6 +272,63 @@ func (p *MemPersistence) ListGroups(_ context.Context, tenantID string) ([]*Stor
 			continue
 		}
 		out = append(out, cloneStoredGroup(g))
+	}
+	return out, nil
+}
+
+func (p *MemPersistence) RecordUnbound(_ context.Context, a *Alert) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	cp := *a
+	p.unbound[a.AlertID] = &cp
+	p.saveSnapshotLocked()
+	return nil
+}
+
+func (p *MemPersistence) ListUnbound(_ context.Context, tenantID string) ([]*Alert, error) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	out := []*Alert{}
+	for _, a := range p.unbound {
+		if tenantID == "" || a.TenantID == tenantID {
+			cp := *a
+			out = append(out, &cp)
+		}
+	}
+	return out, nil
+}
+
+func (p *MemPersistence) DeleteUnbound(_ context.Context, tenantID, alertID string) (*Alert, bool, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	a, ok := p.unbound[alertID]
+	if !ok || (tenantID != "" && a.TenantID != tenantID) {
+		return nil, false, nil
+	}
+	cp := *a
+	delete(p.unbound, alertID)
+	p.saveSnapshotLocked()
+	return &cp, true, nil
+}
+
+func (p *MemPersistence) RecordRCAFeedback(_ context.Context, fb *RCAFeedback) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	cp := *fb
+	p.feedback = append(p.feedback, &cp)
+	p.saveSnapshotLocked()
+	return nil
+}
+
+func (p *MemPersistence) ListRCAFeedback(_ context.Context, tenantID string) ([]*RCAFeedback, error) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	out := []*RCAFeedback{}
+	for _, fb := range p.feedback {
+		if tenantID == "" || fb.TenantID == tenantID {
+			cp := *fb
+			out = append(out, &cp)
+		}
 	}
 	return out, nil
 }
@@ -240,7 +401,6 @@ func (p *MemPersistence) ListAudit(_ context.Context, tenantID, runID string, li
 			break
 		}
 	}
-	// Reverse to chronological order
 	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
 		out[i], out[j] = out[j], out[i]
 	}
@@ -279,3 +439,5 @@ func removeItem(slice []string, item string) []string {
 	}
 	return out
 }
+
+var _ GroupStore = (*MemPersistence)(nil)

@@ -138,6 +138,40 @@ func (c CIByNode) Resolve(_ context.Context, _ string, node string, _ map[string
 	return ci, ok
 }
 
+// DynamicCIStore is a concurrency-safe CIResolver that supports runtime node->CI bindings.
+type DynamicCIStore struct {
+	mu    sync.RWMutex
+	nodes map[string]string // tenant|node -> ciID (and fallback bare node -> ciID)
+}
+
+func NewDynamicCIStore(initial map[string]string) *DynamicCIStore {
+	cp := make(map[string]string, len(initial))
+	for k, v := range initial {
+		cp[k] = v
+	}
+	return &DynamicCIStore{nodes: cp}
+}
+
+func (d *DynamicCIStore) Resolve(_ context.Context, tenantID, node string, _ map[string]string) (string, bool) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if ci, ok := d.nodes[tenantID+"|"+node]; ok {
+		return ci, true
+	}
+	ci, ok := d.nodes[node]
+	return ci, ok
+}
+
+func (d *DynamicCIStore) Bind(tenantID, node, ciID string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if tenantID != "" {
+		d.nodes[tenantID+"|"+node] = ciID
+	} else {
+		d.nodes[node] = ciID
+	}
+}
+
 // ---------- MaintenanceChecker ----------
 
 // MaintenanceWindows holds active maintenance windows keyed by CI id.
@@ -146,6 +180,71 @@ type MaintenanceWindows map[string]string // ciID -> windowID
 func (m MaintenanceWindows) ActiveWindow(_ context.Context, _ string, ciID string, _ time.Time) (string, bool) {
 	id, ok := m[ciID]
 	return id, ok
+}
+
+// MaintenanceWindowRecord represents a time-bounded tenant maintenance window.
+type MaintenanceWindowRecord struct {
+	WindowID string    `json:"window_id"`
+	TenantID string    `json:"tenant_id"`
+	CIID     string    `json:"ci_id"`
+	Reason   string    `json:"reason,omitempty"`
+	StartsAt time.Time `json:"starts_at"`
+	EndsAt   time.Time `json:"ends_at"`
+}
+
+// DynamicMaintenance is a thread-safe MaintenanceChecker with time-bounded windows.
+type DynamicMaintenance struct {
+	mu      sync.RWMutex
+	windows map[string]*MaintenanceWindowRecord // windowID -> record
+}
+
+func NewDynamicMaintenance() *DynamicMaintenance {
+	return &DynamicMaintenance{windows: map[string]*MaintenanceWindowRecord{}}
+}
+
+func (d *DynamicMaintenance) Upsert(rec *MaintenanceWindowRecord) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	cp := *rec
+	d.windows[rec.WindowID] = &cp
+}
+
+func (d *DynamicMaintenance) Delete(tenantID, windowID string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	w, ok := d.windows[windowID]
+	if !ok || (tenantID != "" && w.TenantID != tenantID) {
+		return false
+	}
+	delete(d.windows, windowID)
+	return true
+}
+
+func (d *DynamicMaintenance) List(tenantID string) []*MaintenanceWindowRecord {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	out := []*MaintenanceWindowRecord{}
+	for _, w := range d.windows {
+		if tenantID == "" || w.TenantID == tenantID {
+			cp := *w
+			out = append(out, &cp)
+		}
+	}
+	return out
+}
+
+func (d *DynamicMaintenance) ActiveWindow(_ context.Context, tenantID, ciID string, at time.Time) (string, bool) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	for _, w := range d.windows {
+		if w.TenantID != tenantID || w.CIID != ciID {
+			continue
+		}
+		if !at.Before(w.StartsAt) && !at.After(w.EndsAt) {
+			return w.WindowID, true
+		}
+	}
+	return "", false
 }
 
 // ---------- Topology ----------

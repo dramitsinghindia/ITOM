@@ -10,7 +10,10 @@ services:
       - TENANT_ID=default
       - REDIS_ADDR=redis:6379
       - KAFKA_BROKERS=kafka:9092
+      - DATA_SNAPSHOT_PATH=/data/pipeline-state.json
       - ORCHESTRATOR_WEBHOOK_URL=http://itom-orchestrator:8081/v1/glue/process-group
+    volumes:
+      - pipeline-data:/data
     depends_on:
       - redis
       - kafka
@@ -31,6 +34,9 @@ services:
     environment:
       - PORT=8081
       - TENANT_ID=default
+      - DATA_DIR=/data
+    volumes:
+      - orchestrator-data:/data
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:8081/v1/ready"]
@@ -85,3 +91,5 @@ services:
 volumes:
   redis-data:
   kafka-data:
+  pipeline-data:
+  orchestrator-data:

@@ -1,0 +1,88 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: itom-orchestrator
+  namespace: itom
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: itom-orchestrator
+  namespace: itom
+  labels:
+    app: itom-orchestrator
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: itom-orchestrator
+  template:
+    metadata:
+      labels:
+        app: itom-orchestrator
+    spec:
+      serviceAccountName: itom-orchestrator
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: itom-orchestrator
+        image: itom-orchestrator:latest
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+              - ALL
+        ports:
+        - containerPort: 8081
+        env:
+        - name: PORT
+          value: "8081"
+        - name: REQUIRE_AUTH
+          value: "true"
+        - name: DATA_DIR
+          value: "/data"
+        volumeMounts:
+        - name: data
+          mountPath: /data
+        resources:
+          requests:
+            cpu: "100m"
+            memory: "128Mi"
+          limits:
+            cpu: "500m"
+            memory: "512Mi"
+        livenessProbe:
+          httpGet:
+            path: /v1/health
+            port: 8081
+          initialDelaySeconds: 10
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /v1/ready
+            port: 8081
+          initialDelaySeconds: 5
+          periodSeconds: 5
+      volumes:
+      - name: data
+        emptyDir: {}
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: itom-orchestrator
+  namespace: itom
+spec:
+  selector:
+    app: itom-orchestrator
+  ports:
+  - port: 80
+    targetPort: 8081
+    name: http

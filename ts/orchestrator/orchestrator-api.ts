@@ -1,14 +1,5 @@
-// ts/orchestrator/orchestrator-api.ts - HTTP API around the orchestrator core.
-//
-// Exposes:
-//   POST   /v1/runbooks        - create/update a runbook
-//   GET    /v1/runbooks        - list runbooks
-//   GET    /v1/runbooks/:id    - get a runbook
-//   POST   /v1/runs            - submit a runbook run
-//   GET    /v1/runs/:id        - get a run result/status
-//   POST   /v1/runs/:id/approve - submit an approval decision
-//   GET    /v1/runs            - list runs for a tenant
-//   GET    /v1/audit           - audit log (filterable by run_id, tenant_id, limit)
+// ts/orchestrator/orchestrator-api.ts - HTTP API around the orchestrator core
+// with durable snapshot persistence, audit chain verification, and live events.
 
 import {
   runRunbook,
@@ -17,9 +8,9 @@ import {
   RunResult,
   Principal,
   Decision,
-  AuditEntry,
 } from './orchestrator';
 import { InMemoryRuntime, FakeRuntimeOptions } from './runtime';
+import { ChainedAuditEntry } from './durable-store';
 
 interface RunbookStore {
   [id: string]: Runbook;
@@ -46,13 +37,91 @@ export interface RunRecord {
   promise?: Promise<RunResult>;
 }
 
+export type RunEventListener = (tenantId: string, event: string, payload: unknown) => void;
+
 export class OrchestratorAPI {
   private runbooks: RunbookStore = {};
   private runs: Map<string, RunRecord> = new Map();
+  private listeners: Set<RunEventListener> = new Set();
   public readonly runtime: InMemoryRuntime;
 
   constructor(opts: FakeRuntimeOptions = { asyncApprovals: true, useWallClock: true }) {
     this.runtime = new InMemoryRuntime(opts);
+    this.restoreFromSnapshot();
+  }
+
+  private restoreFromSnapshot(): void {
+    const snap = this.runtime.store.loadSnapshot();
+    if (!snap) return;
+    for (const rb of snap.runbooks ?? []) {
+      this.runbooks[rb.id] = rb;
+    }
+    for (const p of snap.principals ?? []) {
+      this.runtime.registerPrincipal(p);
+    }
+    this.runtime.importAllFreezes(snap.frozenCIs ?? []);
+    this.runtime.importRunHistory(snap.runHistory ?? {});
+    for (const r of snap.runs ?? []) {
+      const rb = this.runbooks[r.runbookId];
+      if (!rb) continue;
+      const result: RunResult | undefined =
+        r.state === 'pending_approval' || r.state === 'running'
+          ? undefined
+          : {
+              runId: r.runId,
+              state: r.state as RunResult['state'],
+              reason: r.reason,
+              approvedBy: r.approvedBy,
+              completedSteps: r.completedSteps ?? [],
+              rolledBackSteps: r.rolledBackSteps ?? [],
+            };
+      this.runs.set(r.runId, {
+        request: {
+          runId: r.runId,
+          tenantId: r.tenantId,
+          runbook: rb,
+          targetCi: r.targetCi,
+          params: {},
+          triggeredBy: 'auto',
+        },
+        state: r.state as ActiveRunState,
+        result,
+      });
+    }
+  }
+
+  private persistSnapshot(): void {
+    this.runtime.store.saveSnapshot({
+      runbooks: Object.values(this.runbooks),
+      principals: this.runtime.listPrincipals(),
+      frozenCIs: this.runtime.exportAllFreezes(),
+      runHistory: this.runtime.exportRunHistory(),
+      runs: Array.from(this.runs.values()).map((rec) => {
+        const view = this.toStatusView(rec);
+        return {
+          runId: view.runId,
+          tenantId: view.tenantId,
+          runbookId: view.runbookId,
+          targetCi: view.targetCi,
+          state: view.state,
+          reason: view.reason,
+          approvedBy: view.approvedBy,
+          completedSteps: view.completedSteps,
+          rolledBackSteps: view.rolledBackSteps,
+        };
+      }),
+    });
+  }
+
+  subscribe(fn: RunEventListener): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  private emitEvent(tenantId: string, event: string, payload: unknown): void {
+    for (const fn of this.listeners) {
+      fn(tenantId, event, payload);
+    }
   }
 
   upsertRunbook(rb: Runbook): Runbook {
@@ -60,6 +129,7 @@ export class OrchestratorAPI {
       throw new Error('runbook id and name are required');
     }
     this.runbooks[rb.id] = rb;
+    this.persistSnapshot();
     return rb;
   }
 
@@ -73,13 +143,22 @@ export class OrchestratorAPI {
 
   registerPrincipal(p: Principal): void {
     this.runtime.registerPrincipal(p);
+    this.persistSnapshot();
   }
 
-  /**
-   * Starts a runbook execution using the stored authoritative runbook definition
-   * (ignoring client-supplied step/approval overrides). Resolves immediately with
-   * pending_approval if awaiting human sign-off, or the final RunResult otherwise.
-   */
+  listPrincipals(tenantId?: string): Principal[] {
+    return this.runtime.listPrincipals(tenantId);
+  }
+
+  setChangeFreeze(tenantId: string, ciId: string, frozen: boolean): void {
+    this.runtime.setChangeFreeze(tenantId, ciId, frozen);
+    this.persistSnapshot();
+  }
+
+  listChangeFreezes(tenantId?: string): string[] {
+    return this.runtime.listChangeFreezes(tenantId);
+  }
+
   async startRun(req: RunRequest): Promise<RunStatusView> {
     const rb = this.getRunbook(req.runbook?.id);
     if (!rb) {
@@ -110,27 +189,27 @@ export class OrchestratorAPI {
           this.runtime.recordRunExecution(req.tenantId, rb.id, req.targetCi.id);
         }
       }
+      this.persistSnapshot();
+      this.emitEvent(req.tenantId, 'run.updated', this.toStatusView(record));
       return result;
     });
     record.promise = runPromise;
 
     if (needsApproval) {
-      // Allow preflight checks to reject immediately if invalid/rate-limited/frozen
-      const raced = await Promise.race([
+      await Promise.race([
         runPromise.then((res) => ({ done: true as const, res })),
         new Promise<{ done: false }>((resolve) => setTimeout(() => resolve({ done: false }), 25)),
       ]);
-      if (raced.done) {
-        return this.toStatusView(record);
-      }
-      return this.toStatusView(record);
+      const view = this.toStatusView(record);
+      this.persistSnapshot();
+      this.emitEvent(req.tenantId, 'run.updated', view);
+      return view;
     }
 
     await runPromise;
     return this.toStatusView(record);
   }
 
-  /** Submits a run and waits until completion (used in synchronous tests/callers). */
   async submitRun(req: RunRequest): Promise<RunResult> {
     const view = await this.startRun(req);
     const rec = this.runs.get(view.runId);
@@ -161,7 +240,6 @@ export class OrchestratorAPI {
     if (!rec) return false;
     if (tenantId && rec.request.tenantId !== tenantId) return false;
     this.runtime.queueDecisionForRun(runId, decision);
-    // Let approval loop process one tick
     await new Promise((r) => setTimeout(r, 15));
     return true;
   }
@@ -175,7 +253,7 @@ export class OrchestratorAPI {
     return out;
   }
 
-  getAudit(runId?: string, tenantId?: string, limit?: number): AuditEntry[] {
+  getAudit(runId?: string, tenantId?: string, limit?: number): ChainedAuditEntry[] {
     let entries = this.runtime.log.filter((e) => {
       if (tenantId && e.tenantId !== tenantId) return false;
       if (runId && e.runId !== runId) return false;
@@ -187,7 +265,12 @@ export class OrchestratorAPI {
     return entries.map((e) => ({ ...e }));
   }
 
+  verifyAuditChain() {
+    return this.runtime.verifyAuditChain();
+  }
+
   shutdown(): void {
+    this.persistSnapshot();
     this.runtime.cancelPendingWaiters();
   }
 

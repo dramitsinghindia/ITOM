@@ -1,8 +1,9 @@
 // Package pipeline holds the alert pipeline core: ingestion, fingerprinting,
 // deduplication and topology-aware correlation.
 //
-// This file wires the HTTP server that exposes the pipeline: event ingestion,
-// group queries, metrics, and health/readiness checks.
+// This file wires the HTTP server that exposes the pipeline: CEM + multi-source
+// ingestion, unbound alert triage, maintenance windows, RCA feedback, group
+// queries, Prometheus metrics, SSE streaming, and health/readiness checks.
 
 package pipeline
 
@@ -11,27 +12,41 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
+	"io"
 	"net/http"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 )
 
+// WebhookDLQEntry captures a failed downstream webhook delivery for inspection/replay.
+type WebhookDLQEntry struct {
+	GroupID  string    `json:"group_id"`
+	TenantID string    `json:"tenant_id"`
+	URL      string    `json:"url"`
+	Error    string    `json:"error"`
+	FailedAt time.Time `json:"failed_at"`
+}
+
 // Server bundles the pipeline runtime components exposed over HTTP.
 type Server struct {
-	Gateway        *Gateway
-	Deduper        *Deduper
-	Correlator     *Correlator
-	Persistence    *MemPersistence
-	Producer       *MemProducer
-	ExtraProducer  Producer // optional external producer (e.g. Kafka)
-	ReadyCheck     func(ctx context.Context) error
-	OnCorrelated   func(ctx context.Context, g *Group)
-	CORSOrigin     string
-	Now            func() time.Time
-	eventsIngested atomic.Int64
-	unboundAlerts  atomic.Int64
+	Gateway       *Gateway
+	Deduper       *Deduper
+	Correlator    *Correlator
+	Persistence   GroupStore
+	Producer      *MemProducer
+	ExtraProducer Producer // optional external producer (e.g. Kafka)
+	CIStore       *DynamicCIStore
+	MaintStore    *DynamicMaintenance
+	Metrics       *MetricsRegistry
+	Stream        *SSEBroadcaster
+	ReadyCheck    func(ctx context.Context) error
+	OnCorrelated  func(ctx context.Context, g *Group)
+	CORSOrigin    string
+	Now           func() time.Time
+
+	dlqMu sync.Mutex
+	dlq   []WebhookDLQEntry
 }
 
 // pipelineDispatcher implements Producer to record messages in MemProducer,
@@ -55,7 +70,7 @@ func (d *pipelineDispatcher) Produce(ctx context.Context, topic, key string, val
 		if err := json.Unmarshal(value, &ev); err != nil {
 			return fmt.Errorf("decode normalized event: %w", err)
 		}
-		d.server.eventsIngested.Add(1)
+		d.server.Metrics.EventsIngested.Add(1)
 		if _, err := d.server.Deduper.Handle(ctx, &ev); err != nil {
 			return fmt.Errorf("dedup event: %w", err)
 		}
@@ -65,11 +80,14 @@ func (d *pipelineDispatcher) Produce(ctx context.Context, topic, key string, val
 			return fmt.Errorf("decode deduped alert: %w", err)
 		}
 		if alert.State == StateSuppressed {
+			d.server.Metrics.AlertsSuppressed.Add(1)
 			return nil
 		}
+		d.server.Metrics.AlertsDeduped.Add(1)
 		if alert.CIID == "" {
-			d.server.unboundAlerts.Add(1)
-			log.Printf("unbound alert queued: tenant=%s fingerprint=%s check=%s", alert.TenantID, alert.Fingerprint, alert.CheckName)
+			d.server.Metrics.UnboundAlerts.Add(1)
+			_ = d.server.Persistence.RecordUnbound(ctx, &alert)
+			jsonLogger.Warn("unbound alert queued", "tenant_id", alert.TenantID, "alert_id", alert.AlertID, "check", alert.CheckName)
 			return nil
 		}
 		if _, err := d.server.Correlator.Handle(ctx, &alert); err != nil {
@@ -83,6 +101,7 @@ func (d *pipelineDispatcher) Produce(ctx context.Context, topic, key string, val
 		if err := d.server.Persistence.StoreGroup(ctx, &grp); err != nil {
 			return fmt.Errorf("persist group: %w", err)
 		}
+		d.server.Stream.Publish(grp.TenantID, "group.updated", &grp)
 		if d.server.OnCorrelated != nil && grp.RootCause != nil && grp.Status != "resolved" {
 			d.server.OnCorrelated(ctx, &grp)
 		}
@@ -91,38 +110,68 @@ func (d *pipelineDispatcher) Produce(ctx context.Context, topic, key string, val
 }
 
 // NewServer creates a Server with default configuration, wired pipeline stages,
-// and in-memory ports.
+// dynamic CMDB/maintenance stores, Prometheus metrics, and SSE broadcaster.
 func NewServer() *Server {
 	producer := NewMemProducer()
 	store := NewMemStore()
 	persistence := NewMemPersistence()
+	ciStore := NewDynamicCIStore(nil)
+	maintStore := NewDynamicMaintenance()
 
 	s := &Server{
 		Persistence: persistence,
 		Producer:    producer,
+		CIStore:     ciStore,
+		MaintStore:  maintStore,
+		Metrics:     NewMetricsRegistry(),
+		Stream:      NewSSEBroadcaster(),
 		CORSOrigin:  "*",
 		Now:         time.Now,
 	}
 	dispatcher := &pipelineDispatcher{server: s}
 
 	s.Deduper = &Deduper{
-		Store:       store,
-		Maintenance: MaintenanceWindows{},
-		Producer:    dispatcher,
-		StaleAfter:  time.Hour,
+		Store:         store,
+		Maintenance:   maintStore,
+		Producer:      dispatcher,
+		StaleAfter:    time.Hour,
+		FlapThreshold: 4,
 	}
 	s.Correlator = NewCorrelator(DefaultCorrelatorConfig(), MemTopo{}, nil, dispatcher)
 	s.Gateway = &Gateway{
-		Tenants:  DevTenantResolver{DefaultTenant: "default"},
-		CIs:      CIByNode{},
+		Tenants:  EnterpriseTenantResolver{DefaultTenant: "default"},
+		CIs:      ciStore,
 		Producer: dispatcher,
 		Now:      time.Now,
 	}
 	return s
 }
 
-// SetWebhook configures an asynchronous webhook invoked whenever an open group
-// is correlated with a root cause.
+// StartSweeper periodically expires stale/over-age correlation groups.
+func (s *Server) StartSweeper(ctx context.Context, interval, idleAfter time.Duration) {
+	if interval <= 0 {
+		interval = time.Minute
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-ticker.C:
+				if closed, err := s.Correlator.ExpireStale(ctx, now, idleAfter); err != nil {
+					jsonLogger.Error("sweeper expire error", "err", err)
+				} else if len(closed) > 0 {
+					jsonLogger.Info("sweeper closed stale groups", "count", len(closed))
+				}
+			}
+		}
+	}()
+}
+
+// SetWebhook configures an asynchronous webhook with exponential backoff retry
+// and DLQ capture invoked whenever an open group is correlated with a root cause.
 func (s *Server) SetWebhook(url, apiKey string, timeout time.Duration) {
 	if url == "" {
 		return
@@ -134,57 +183,161 @@ func (s *Server) SetWebhook(url, apiKey string, timeout time.Duration) {
 			return
 		}
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), timeout)
-			defer cancel()
-			req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-			if err != nil {
-				log.Printf("webhook request build error: %v", err)
-				return
+			var lastErr error
+			backoff := 200 * time.Millisecond
+			for attempt := 0; attempt < 3; attempt++ {
+				ctx, cancel := context.WithTimeout(context.Background(), timeout)
+				req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+				if err != nil {
+					cancel()
+					lastErr = err
+					break
+				}
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("X-Tenant-ID", g.TenantID)
+				if apiKey != "" {
+					req.Header.Set("X-API-Key", apiKey)
+				}
+				resp, err := client.Do(req)
+				cancel()
+				if err == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+					resp.Body.Close()
+					s.Metrics.WebhookSuccess.Add(1)
+					return
+				}
+				if err != nil {
+					lastErr = err
+				} else {
+					lastErr = fmt.Errorf("webhook returned HTTP %d", resp.StatusCode)
+					resp.Body.Close()
+				}
+				time.Sleep(backoff)
+				backoff *= 2
 			}
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("X-Tenant-ID", g.TenantID)
-			if apiKey != "" {
-				req.Header.Set("X-API-Key", apiKey)
-			}
-			resp, err := client.Do(req)
-			if err != nil {
-				log.Printf("webhook delivery error: %v", err)
-				return
-			}
-			resp.Body.Close()
+			s.Metrics.WebhookFailures.Add(1)
+			s.dlqMu.Lock()
+			s.dlq = append(s.dlq, WebhookDLQEntry{
+				GroupID:  g.GroupID,
+				TenantID: g.TenantID,
+				URL:      url,
+				Error:    fmt.Sprint(lastErr),
+				FailedAt: time.Now().UTC(),
+			})
+			s.dlqMu.Unlock()
+			jsonLogger.Error("webhook delivery failed after retries", "group_id", g.GroupID, "tenant_id", g.TenantID, "err", lastErr)
 		}()
 	}
 }
 
-// Routes returns an http.Handler with all pipeline routes and security/CORS middleware.
+// Routes returns an http.Handler with all pipeline routes and observability/security middleware.
 func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/events", IngestHandler(s.Gateway))
+	mux.HandleFunc("/v1/ingest/alertmanager", s.handleIngestAdapter(ParseAlertmanagerWebhook))
+	mux.HandleFunc("/v1/ingest/datadog", s.handleIngestAdapter(ParseDatadogWebhook))
+	mux.HandleFunc("/v1/ingest/cloudwatch", s.handleIngestAdapter(ParseCloudWatchWebhook))
 	mux.HandleFunc("/v1/groups", s.handleGroups)
-	mux.HandleFunc("/v1/groups/", s.handleGroup)
+	mux.HandleFunc("/v1/groups/", s.handleGroupRoutes)
+	mux.HandleFunc("/v1/unbound-alerts", s.handleUnboundAlerts)
+	mux.HandleFunc("/v1/unbound-alerts/", s.handleUnboundBind)
+	mux.HandleFunc("/v1/maintenance", s.handleMaintenance)
+	mux.HandleFunc("/v1/maintenance/", s.handleMaintenanceDelete)
+	mux.HandleFunc("/v1/rca-feedback", s.handleListFeedback)
+	mux.HandleFunc("/v1/dlq", s.handleDLQ)
+	mux.HandleFunc("/v1/stream", s.handleStream)
 	mux.HandleFunc("/v1/health", s.handleHealth)
 	mux.HandleFunc("/v1/ready", s.handleReady)
 	mux.HandleFunc("/v1/metrics", s.handleMetrics)
+	mux.HandleFunc("/metrics", s.handlePrometheusMetrics)
 	return s.withMiddleware(mux)
 }
 
 func (s *Server) withMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		traceID := traceIDFromRequest(r)
+		w.Header().Set("X-Trace-ID", traceID)
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Cache-Control", "no-store")
 		if s.CORSOrigin != "" {
 			w.Header().Set("Access-Control-Allow-Origin", s.CORSOrigin)
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-Tenant-ID")
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-Tenant-ID, traceparent, X-Trace-ID")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		next.ServeHTTP(w, r)
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+
+		dur := time.Since(start)
+		normPath := normalizeMetricPath(r.URL.Path)
+		s.Metrics.ObserveHTTP(r.Method, normPath, rec.status, dur)
+		if r.URL.Path != "/v1/health" && r.URL.Path != "/v1/ready" {
+			jsonLogger.Info("http_request",
+				"method", r.Method,
+				"path", r.URL.Path,
+				"status", rec.status,
+				"duration_ms", dur.Milliseconds(),
+				"trace_id", traceID,
+			)
+		}
 	})
+}
+
+func (s *Server) handleIngestAdapter(parser func([]byte) ([]Event, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		tenantID, err := s.Gateway.Tenants.Resolve(r)
+		if err != nil {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+		if err != nil {
+			http.Error(w, "invalid payload", http.StatusBadRequest)
+			return
+		}
+		batch, err := parser(raw)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		now := s.Gateway.Now()
+		for i := range batch {
+			e := &batch[i]
+			e.TenantID = tenantID
+			e.EventID = newID()
+			e.ReceivedAt = now
+			if e.ObservedAt.IsZero() || e.ObservedAt.After(now.Add(5*time.Minute)) {
+				e.ObservedAt = now
+			}
+			if e.CIID == "" && s.Gateway.CIs != nil {
+				if ci, ok := s.Gateway.CIs.Resolve(r.Context(), tenantID, e.Node, e.Labels); ok {
+					e.CIID = ci
+				}
+			}
+			e.Fingerprint = Fingerprint(e)
+		}
+		for i := range batch {
+			e := &batch[i]
+			payload, _ := json.Marshal(e)
+			if err := s.Gateway.Producer.Produce(r.Context(), TopicNormalized, e.TenantID+"|"+e.Fingerprint, payload); err != nil {
+				http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+				return
+			}
+		}
+		writeJSONStatus(w, http.StatusAccepted, map[string]interface{}{
+			"accepted": len(batch),
+			"source":   batch[0].SourceSys,
+		})
+	}
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -223,11 +376,23 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	fmt.Fprintf(w, `{"groups":%d,"messages":%d,"events_ingested":%d,"unbound_alerts":%d}`,
+	fmt.Fprintf(w, `{"groups":%d,"messages":%d,"events_ingested":%d,"alerts_deduped":%d,"alerts_suppressed":%d,"unbound_alerts":%d,"webhook_failures":%d}`,
 		s.Persistence.GroupsCount(r.Context()),
 		len(s.Producer.Messages(TopicDeduped)),
-		s.eventsIngested.Load(),
-		s.unboundAlerts.Load())
+		s.Metrics.EventsIngested.Load(),
+		s.Metrics.AlertsDeduped.Load(),
+		s.Metrics.AlertsSuppressed.Load(),
+		s.Metrics.UnboundAlerts.Load(),
+		s.Metrics.WebhookFailures.Load())
+}
+
+func (s *Server) handlePrometheusMetrics(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	_, _ = w.Write([]byte(s.Metrics.RenderPrometheus(s.Persistence.GroupsCount(r.Context()))))
 }
 
 func (s *Server) handleGroups(w http.ResponseWriter, r *http.Request) {
@@ -253,7 +418,13 @@ func (s *Server) handleGroups(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, groups)
 }
 
-func (s *Server) handleGroup(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleGroupRoutes(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/v1/groups/")
+	if strings.HasSuffix(rest, "/rca-feedback") {
+		groupID := strings.TrimSuffix(rest, "/rca-feedback")
+		s.handleRCAFeedback(w, r, groupID)
+		return
+	}
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -263,12 +434,11 @@ func (s *Server) handleGroup(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	groupID := strings.TrimPrefix(r.URL.Path, "/v1/groups/")
-	if groupID == "" || strings.Contains(groupID, "/") {
+	if rest == "" || strings.Contains(rest, "/") {
 		http.Error(w, "group id required", http.StatusBadRequest)
 		return
 	}
-	g, ok, err := s.Persistence.GetGroup(r.Context(), groupID)
+	g, ok, err := s.Persistence.GetGroup(r.Context(), rest)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -284,10 +454,278 @@ func (s *Server) handleGroup(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, g)
 }
 
+func (s *Server) handleRCAFeedback(w http.ResponseWriter, r *http.Request, groupID string) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	tenantID, err := s.Gateway.Tenants.Resolve(r)
+	if err != nil {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	g, ok, err := s.Persistence.GetGroup(r.Context(), groupID)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !ok {
+		http.Error(w, "group not found", http.StatusNotFound)
+		return
+	}
+	if g.TenantID != tenantID {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	var req struct {
+		ActualCI string `json:"actual_ci"`
+		Accurate bool   `json:"accurate"`
+		Actor    string `json:"actor"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes)).Decode(&req); err != nil {
+		http.Error(w, "invalid payload", http.StatusBadRequest)
+		return
+	}
+	predictedCI := ""
+	var predFeatures, actualFeatures map[string]float64
+	if g.RootCause != nil {
+		predictedCI = g.RootCause.CIID
+		predFeatures = g.RootCause.Features
+	}
+	for _, c := range g.Candidates {
+		if c.CIID == req.ActualCI {
+			actualFeatures = c.Features
+			break
+		}
+	}
+	fb := &RCAFeedback{
+		GroupID:     groupID,
+		TenantID:    tenantID,
+		PredictedCI: predictedCI,
+		ActualCI:    req.ActualCI,
+		Accurate:    req.Accurate,
+		Actor:       req.Actor,
+		At:          s.Now().UTC(),
+	}
+	if err := s.Persistence.RecordRCAFeedback(r.Context(), fb); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.Correlator.TuneWeights(tenantID, req.Accurate, predFeatures, actualFeatures)
+	writeJSONStatus(w, http.StatusCreated, fb)
+}
+
+func (s *Server) handleListFeedback(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	tenantID, err := s.Gateway.Tenants.Resolve(r)
+	if err != nil {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	list, err := s.Persistence.ListRCAFeedback(r.Context(), tenantID)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, list)
+}
+
+func (s *Server) handleUnboundAlerts(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	tenantID, err := s.Gateway.Tenants.Resolve(r)
+	if err != nil {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	alerts, err := s.Persistence.ListUnbound(r.Context(), tenantID)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, alerts)
+}
+
+func (s *Server) handleUnboundBind(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	tenantID, err := s.Gateway.Tenants.Resolve(r)
+	if err != nil {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	rest := strings.TrimPrefix(r.URL.Path, "/v1/unbound-alerts/")
+	if !strings.HasSuffix(rest, "/bind") {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	alertID := strings.TrimSuffix(rest, "/bind")
+	var req struct {
+		CIID string `json:"ci_id"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes)).Decode(&req); err != nil || strings.TrimSpace(req.CIID) == "" {
+		http.Error(w, "ci_id is required", http.StatusBadRequest)
+		return
+	}
+	alert, ok, err := s.Persistence.DeleteUnbound(r.Context(), tenantID, alertID)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !ok {
+		http.Error(w, "unbound alert not found", http.StatusNotFound)
+		return
+	}
+	if s.CIStore != nil && alert.Node != "" {
+		s.CIStore.Bind(tenantID, alert.Node, req.CIID)
+	}
+	alert.CIID = req.CIID
+	group, err := s.Correlator.Handle(r.Context(), alert)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, map[string]interface{}{"bound": true, "alert_id": alertID, "ci_id": req.CIID, "group": group})
+}
+
+func (s *Server) handleMaintenance(w http.ResponseWriter, r *http.Request) {
+	tenantID, err := s.Gateway.Tenants.Resolve(r)
+	if err != nil {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if s.MaintStore == nil {
+		http.Error(w, "maintenance store not configured", http.StatusNotImplemented)
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, s.MaintStore.List(tenantID))
+	case http.MethodPost:
+		var rec MaintenanceWindowRecord
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes)).Decode(&rec); err != nil {
+			http.Error(w, "invalid payload", http.StatusBadRequest)
+			return
+		}
+		if rec.CIID == "" {
+			http.Error(w, "ci_id is required", http.StatusBadRequest)
+			return
+		}
+		if rec.WindowID == "" {
+			rec.WindowID = "mw-" + newID()[:8]
+		}
+		rec.TenantID = tenantID
+		if rec.StartsAt.IsZero() {
+			rec.StartsAt = s.Now().UTC()
+		}
+		if rec.EndsAt.IsZero() {
+			rec.EndsAt = rec.StartsAt.Add(time.Hour)
+		}
+		s.MaintStore.Upsert(&rec)
+		writeJSONStatus(w, http.StatusCreated, rec)
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Server) handleMaintenanceDelete(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	tenantID, err := s.Gateway.Tenants.Resolve(r)
+	if err != nil {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	id := strings.TrimPrefix(r.URL.Path, "/v1/maintenance/")
+	if id == "" || s.MaintStore == nil || !s.MaintStore.Delete(tenantID, id) {
+		http.Error(w, "maintenance window not found", http.StatusNotFound)
+		return
+	}
+	writeJSON(w, map[string]bool{"deleted": true})
+}
+
+func (s *Server) handleDLQ(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	tenantID, err := s.Gateway.Tenants.Resolve(r)
+	if err != nil {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	s.dlqMu.Lock()
+	defer s.dlqMu.Unlock()
+	out := []WebhookDLQEntry{}
+	for _, e := range s.dlq {
+		if e.TenantID == tenantID {
+			out = append(out, e)
+		}
+	}
+	writeJSON(w, out)
+}
+
+func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	tenantID, err := s.Gateway.Tenants.Resolve(r)
+	if err != nil {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	ch := s.Stream.Subscribe(tenantID)
+	defer s.Stream.Unsubscribe(ch)
+
+	_, _ = fmt.Fprintf(w, "event: connected\ndata: {\"tenant_id\":%q}\n\n", tenantID)
+	flusher.Flush()
+
+	keepAlive := time.NewTicker(15 * time.Second)
+	defer keepAlive.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case msg, open := <-ch:
+			if !open {
+				return
+			}
+			_, _ = w.Write(msg)
+			flusher.Flush()
+		case <-keepAlive.C:
+			_, _ = w.Write([]byte(": keepalive\n\n"))
+			flusher.Flush()
+		}
+	}
+}
+
 func writeJSON(w http.ResponseWriter, v interface{}) {
+	writeJSONStatus(w, http.StatusOK, v)
+}
+
+func writeJSONStatus(w http.ResponseWriter, status int, v interface{}) {
 	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
 	if err := json.NewEncoder(w).Encode(v); err != nil {
-		log.Printf("failed to write JSON: %v", err)
+		jsonLogger.Error("failed to write JSON", "err", err)
 	}
 }
 
@@ -298,9 +736,9 @@ func (s *Server) ListenAndServe(addr string) error {
 		Handler:           s.Routes(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      15 * time.Second,
+		WriteTimeout:      0, // allow long-lived SSE streams; handler timeouts enforced per request
 		IdleTimeout:       60 * time.Second,
 	}
-	log.Printf("pipeline server listening on %s", addr)
+	jsonLogger.Info("pipeline server listening", "addr", addr)
 	return srv.ListenAndServe()
 }

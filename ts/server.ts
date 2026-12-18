@@ -1,25 +1,34 @@
-// ts/server.ts - Unified HTTP server for the TypeScript ITOM modules:
-// Orchestrator API, Service Map API, and Pipeline-Orchestrator Glue.
+// ts/server.ts - Enterprise HTTP server for the TypeScript ITOM modules:
+// Orchestrator API, Service Map API, Glue, JWT/API-Key Auth, Prometheus /metrics,
+// SSE /v1/stream, Change Freezes, Principals, and Tamper-Evident Audit Verify.
 
 import * as http from 'http';
 import * as crypto from 'crypto';
 import { URL } from 'url';
 import { OrchestratorAPI } from './orchestrator/orchestrator-api';
-import { Runbook, RunRequest, Decision } from './orchestrator/orchestrator';
-import { signRunbook } from './orchestrator/runtime';
+import { Principal, Runbook, RunRequest, Decision } from './orchestrator/orchestrator';
+import { signRunbook, signRunbookEd25519 } from './orchestrator/runtime';
 import { ServiceMapAPI } from './service-map/service-map-api';
 import { HealthUpdate } from './service-map/topology-utils';
-import { PipelineOrchestratorGlue, CorrelatedGroup } from './glue/pipeline-orchestrator-glue';
+import { PipelineOrchestratorGlue, CorrelatedGroup, RunbookMapping, CiMetadata } from './glue/pipeline-orchestrator-glue';
+import { authenticateRequest } from './auth';
 
 const MAX_BODY_BYTES = 1 << 20; // 1 MiB
 
 export interface ServerConfig {
   port?: number;
   signingSecret?: string;
+  ed25519PublicKey?: string;
+  ed25519PrivateKey?: string;
+  jwtSecret?: string;
   apiKeys?: Record<string, string>; // key -> tenantId
   requireAuth?: boolean;
   defaultTenant?: string;
   corsOrigin?: string;
+  dataDir?: string;
+  collectorUrl?: string;
+  notificationWebhookUrl?: string;
+  allowPrivateWebhooks?: boolean;
 }
 
 export interface ITOMTSApp {
@@ -32,23 +41,46 @@ export interface ITOMTSApp {
 
 export function createITOMTSApp(cfg: ServerConfig = {}): ITOMTSApp {
   const signingSecret = cfg.signingSecret ?? process.env.RUNBOOK_SIGNING_SECRET ?? 'itom-dev-signing-secret';
+  const ed25519PublicKey = cfg.ed25519PublicKey ?? process.env.RUNBOOK_ED25519_PUBLIC_KEY;
+  const ed25519PrivateKey = cfg.ed25519PrivateKey ?? process.env.RUNBOOK_ED25519_PRIVATE_KEY;
+  const jwtSecret = cfg.jwtSecret ?? process.env.JWT_SECRET;
   const defaultTenant = cfg.defaultTenant ?? process.env.TENANT_ID ?? 'default';
   const corsOrigin = cfg.corsOrigin ?? process.env.CORS_ORIGIN ?? '*';
   const apiKeys = cfg.apiKeys ?? parseAPIKeys(process.env.API_KEYS ?? '');
   const requireAuth = cfg.requireAuth ?? process.env.REQUIRE_AUTH === 'true';
   const internalWebhookKey = process.env.INTERNAL_WEBHOOK_KEY ?? '';
+  const dataDir = cfg.dataDir ?? process.env.DATA_DIR;
 
   const orchestrator = new OrchestratorAPI({
     asyncApprovals: true,
     useWallClock: true,
     signingSecret,
+    ed25519PublicKey,
+    dataDir,
+    executorConfig: {
+      collectorUrl: cfg.collectorUrl ?? process.env.COLLECTOR_URL,
+      collectorApiKey: process.env.COLLECTOR_API_KEY,
+      notificationWebhookUrl: cfg.notificationWebhookUrl ?? process.env.NOTIFICATION_WEBHOOK_URL,
+      allowPrivateWebhooks: cfg.allowPrivateWebhooks ?? process.env.ALLOW_PRIVATE_WEBHOOKS === 'true',
+    },
   });
   const serviceMap = new ServiceMapAPI();
   serviceMap.getOrCreate('checkout');
+  serviceMap.getOrCreate('payments', {
+    serviceId: 'payments',
+    nodes: [
+      { id: 'svc-payments', name: 'Payments API', ciClass: 'service', environment: 'prod', health: 'healthy', openAlerts: 0 },
+      { id: 'redis-session', name: 'Session Redis', ciClass: 'database', environment: 'prod', health: 'healthy', openAlerts: 0 },
+      { id: 'host-pay1', name: 'pay1.host.internal', ciClass: 'host', environment: 'prod', health: 'healthy', openAlerts: 0 },
+    ],
+    edges: [
+      { id: 'pe1', source: 'svc-payments', target: 'redis-session', relType: 'depends_on' },
+      { id: 'pe2', source: 'redis-session', target: 'host-pay1', relType: 'runs_on' },
+    ],
+  });
 
   const glue = new PipelineOrchestratorGlue(orchestrator);
 
-  // Seed enterprise-safe default runbooks with valid HMAC signatures
   const seedRunbooks: Omit<Runbook, 'signature'>[] = [
     {
       id: 'rb1',
@@ -93,8 +125,13 @@ export function createITOMTSApp(cfg: ServerConfig = {}): ITOMTSApp {
       },
       maxRunsPerCiPerHour: 2,
       steps: [
-        { id: 'drain', action: 'service.drain', args: { target: '{{cluster}}' }, timeoutMs: 120_000,
-          rollback: { action: 'service.undrain', args: { target: '{{cluster}}' } } },
+        {
+          id: 'drain',
+          action: 'service.drain',
+          args: { target: '{{cluster}}' },
+          timeoutMs: 120_000,
+          rollback: { action: 'service.undrain', args: { target: '{{cluster}}' } },
+        },
         { id: 'failover', action: 'db.failover_verify', args: { cluster: '{{cluster}}' }, timeoutMs: 300_000 },
       ],
     },
@@ -112,15 +149,19 @@ export function createITOMTSApp(cfg: ServerConfig = {}): ITOMTSApp {
         timeoutMs: 300_000,
       },
       maxRunsPerCiPerHour: 10,
-      steps: [
-        { id: 'flush', action: 'cache.flush', args: { cache: '{{cache}}' }, timeoutMs: 60_000 },
-      ],
+      steps: [{ id: 'flush', action: 'cache.flush', args: { cache: '{{cache}}' }, timeoutMs: 60_000 }],
     },
   ];
 
   for (const raw of seedRunbooks) {
-    const signed: Runbook = { ...raw, signature: signRunbook(raw, signingSecret) };
-    orchestrator.upsertRunbook(signed);
+    const existing = orchestrator.getRunbook(raw.id);
+    const sig = ed25519PrivateKey
+      ? signRunbookEd25519(raw, ed25519PrivateKey)
+      : signRunbook(raw, signingSecret);
+    const signed: Runbook = existing ?? { ...raw, signature: sig };
+    if (!existing) {
+      orchestrator.upsertRunbook(signed);
+    }
     glue.registerRunbook(signed);
   }
 
@@ -130,35 +171,23 @@ export function createITOMTSApp(cfg: ServerConfig = {}): ITOMTSApp {
   glue.addMapping({ ciClass: 'database', runbookId: 'rb2', environment: 'prod', minScore: 0.7, autoApprove: true });
   glue.addMapping({ ciClass: 'service', runbookId: 'rb1', environment: 'staging', minScore: 0.6, autoApprove: true });
 
-  const resolveTenant = (req: http.IncomingMessage): string | null => {
-    const hdrTenant = String(req.headers['x-tenant-id'] ?? '').trim();
-    if (Object.keys(apiKeys).length > 0 || requireAuth) {
-      let token = String(req.headers['x-api-key'] ?? '').trim();
-      if (!token) {
-        const auth = String(req.headers['authorization'] ?? '').trim();
-        if (auth.toLowerCase().startsWith('bearer ')) {
-          token = auth.slice(7).trim();
-        }
-      }
-      if (!token) return null;
-      if (
-        internalWebhookKey &&
-        token.length === internalWebhookKey.length &&
-        crypto.timingSafeEqual(Buffer.from(token), Buffer.from(internalWebhookKey))
-      ) {
-        return hdrTenant || defaultTenant;
-      }
-      for (const [k, t] of Object.entries(apiKeys)) {
-        if (k.length === token.length && crypto.timingSafeEqual(Buffer.from(k), Buffer.from(token))) {
-          return t;
-        }
-      }
-      return null;
+  // SSE subscribers
+  const sseSubscribers = new Set<{ tenantId: string; res: http.ServerResponse }>();
+  const publishSSE = (tenantId: string, event: string, payload: unknown) => {
+    const frame = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
+    for (const sub of sseSubscribers) {
+      if (sub.tenantId && sub.tenantId !== tenantId) continue;
+      sub.res.write(frame);
     }
-    return hdrTenant || defaultTenant;
   };
+  orchestrator.subscribe((tenantId, event, payload) => publishSSE(tenantId, event, payload));
+
+  const httpRequests = new Map<string, number>();
 
   const handler: http.RequestListener = async (req, res) => {
+    const start = Date.now();
+    const traceId = extractTraceId(req);
+    res.setHeader('X-Trace-ID', traceId);
     setSecurityHeaders(res, corsOrigin);
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
@@ -169,37 +198,127 @@ export function createITOMTSApp(cfg: ServerConfig = {}): ITOMTSApp {
     const parsed = new URL(req.url ?? '/', 'http://localhost');
     const path = parsed.pathname;
 
+    const finishLog = (status: number) => {
+      const key = `${req.method ?? 'GET'}:${normalizePath(path)}:${status}`;
+      httpRequests.set(key, (httpRequests.get(key) ?? 0) + 1);
+      if (path !== '/v1/health' && path !== '/v1/ready' && path !== '/metrics') {
+        console.log(JSON.stringify({
+          level: 'info',
+          msg: 'http_request',
+          method: req.method,
+          path,
+          status,
+          duration_ms: Date.now() - start,
+          trace_id: traceId,
+        }));
+      }
+    };
+
     try {
-      // Unauthenticated liveness/readiness probes
+      // Unauthenticated probes & Prometheus metrics
       if (req.method === 'GET' && path === '/v1/health') {
+        finishLog(200);
         return sendJson(res, 200, { status: 'ok', time: Date.now() });
       }
       if (req.method === 'GET' && path === '/v1/ready') {
+        finishLog(200);
         return sendJson(res, 200, { status: 'ready', time: Date.now() });
       }
+      if (req.method === 'GET' && path === '/metrics') {
+        const runs = orchestrator.listRuns();
+        const pending = runs.filter((r) => r.state === 'pending_approval').length;
+        const chain = orchestrator.verifyAuditChain();
+        const lines = [
+          '# HELP itom_runs_total Total orchestrator runs.',
+          '# TYPE itom_runs_total gauge',
+          `itom_runs_total ${runs.length}`,
+          '# HELP itom_runs_pending_approval Current runs awaiting approval.',
+          '# TYPE itom_runs_pending_approval gauge',
+          `itom_runs_pending_approval ${pending}`,
+          '# HELP itom_audit_entries_total Total tamper-evident audit entries.',
+          '# TYPE itom_audit_entries_total counter',
+          `itom_audit_entries_total ${chain.checked}`,
+          '# HELP itom_audit_chain_valid Audit chain integrity (1=valid, 0=broken).',
+          '# TYPE itom_audit_chain_valid gauge',
+          `itom_audit_chain_valid ${chain.valid ? 1 : 0}`,
+        ];
+        for (const [k, count] of httpRequests.entries()) {
+          const [m, p, st] = k.split(':');
+          lines.push(`itom_orchestrator_http_requests_total{method="${m}",path="${p}",status="${st}"} ${count}`);
+        }
+        res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8' });
+        res.end(lines.join('\n') + '\n');
+        return;
+      }
 
-      const tenantId = resolveTenant(req);
-      if (!tenantId) {
+      const authCtx = authenticateRequest(req, {
+        jwtSecret,
+        apiKeys,
+        requireAuth,
+        internalWebhookKey,
+        defaultTenant,
+      });
+      if (!authCtx) {
+        finishLog(401);
         return sendJson(res, 401, { error: 'unauthorized' });
+      }
+      const { tenantId } = authCtx;
+
+      // SSE Stream
+      if (req.method === 'GET' && path === '/v1/stream') {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive',
+        });
+        res.write(`event: connected\ndata: ${JSON.stringify({ tenant_id: tenantId })}\n\n`);
+        const sub = { tenantId, res };
+        sseSubscribers.add(sub);
+        const timer = setInterval(() => res.write(': keepalive\n\n'), 15_000);
+        req.on('close', () => {
+          clearInterval(timer);
+          sseSubscribers.delete(sub);
+        });
+        return;
+      }
+
+      if (req.method === 'GET' && path === '/v1/metrics') {
+        const runs = orchestrator.listRuns(tenantId);
+        const chain = orchestrator.verifyAuditChain();
+        finishLog(200);
+        return sendJson(res, 200, {
+          runs: runs.length,
+          pending_approval: runs.filter((r) => r.state === 'pending_approval').length,
+          audit_entries: orchestrator.getAudit(undefined, tenantId).length,
+          audit_chain_valid: chain.valid,
+        });
       }
 
       // Runbooks
       if (req.method === 'GET' && path === '/v1/runbooks') {
+        finishLog(200);
         return sendJson(res, 200, orchestrator.listRunbooks());
       }
       if (req.method === 'POST' && path === '/v1/runbooks') {
         const body = await readJsonBody<Runbook>(req);
         if (!body.signature) {
-          body.signature = signRunbook(body, signingSecret);
+          body.signature = ed25519PrivateKey
+            ? signRunbookEd25519(body, ed25519PrivateKey)
+            : signRunbook(body, signingSecret);
         }
         const saved = orchestrator.upsertRunbook(body);
         glue.registerRunbook(saved);
+        finishLog(200);
         return sendJson(res, 200, saved);
       }
       if (req.method === 'GET' && path.startsWith('/v1/runbooks/')) {
         const id = decodeURIComponent(path.slice('/v1/runbooks/'.length));
         const rb = orchestrator.getRunbook(id);
-        if (!rb) return sendJson(res, 404, { error: 'runbook not found' });
+        if (!rb) {
+          finishLog(404);
+          return sendJson(res, 404, { error: 'runbook not found' });
+        }
+        finishLog(200);
         return sendJson(res, 200, rb);
       }
 
@@ -207,63 +326,131 @@ export function createITOMTSApp(cfg: ServerConfig = {}): ITOMTSApp {
       if (req.method === 'GET' && path === '/v1/runs') {
         const qTenant = parsed.searchParams.get('tenant_id');
         if (qTenant && qTenant !== tenantId) {
+          finishLog(403);
           return sendJson(res, 403, { error: 'forbidden: tenant mismatch' });
         }
-        return sendJson(res, 200, orchestrator.listRuns(tenantId));
+        finishLog(200);
+        return sendJson(res, 200, orchestrator.listRuns(tenantId).map(toSnakeRunResult));
       }
       if (req.method === 'POST' && path === '/v1/runs') {
         const body = await readJsonBody<RunRequest>(req);
+        // When authenticated via JWT, derive triggeredBy strictly from verified token claims
+        const triggeredBy = authCtx.viaJwt && authCtx.principal ? authCtx.principal : body.triggeredBy;
+        if (authCtx.viaJwt && authCtx.principal) {
+          orchestrator.registerPrincipal(authCtx.principal);
+        }
         const effectiveReq: RunRequest = {
           ...body,
-          tenantId, // enforce verified tenant identity
+          tenantId,
+          triggeredBy,
           runId: body.runId || `run-${crypto.randomUUID()}`,
         };
         const view = await orchestrator.startRun(effectiveReq);
-        return sendJson(res, view.state === 'pending_approval' ? 202 : 200, toSnakeRunResult(view));
+        const code = view.state === 'pending_approval' ? 202 : 200;
+        finishLog(code);
+        return sendJson(res, code, toSnakeRunResult(view));
       }
       if (req.method === 'POST' && path.startsWith('/v1/runs/') && path.endsWith('/approve')) {
         const runId = decodeURIComponent(path.slice('/v1/runs/'.length, -'/approve'.length));
         const body = await readJsonBody<{ approver_id?: string; approverId?: string; approve: boolean; comment?: string }>(req);
+        let approverId = body.approverId ?? body.approver_id ?? '';
+        if (authCtx.viaJwt && authCtx.principal) {
+          orchestrator.registerPrincipal(authCtx.principal);
+          approverId = authCtx.principal.id;
+        }
+        if (!approverId) {
+          finishLog(400);
+          return sendJson(res, 400, { error: 'approver_id is required' });
+        }
         const decision: Decision = {
-          approverId: body.approverId ?? body.approver_id ?? '',
+          approverId,
           approve: Boolean(body.approve),
           comment: body.comment,
         };
-        if (!decision.approverId) {
-          return sendJson(res, 400, { error: 'approver_id is required' });
-        }
         const ok = await orchestrator.decide(runId, decision, tenantId);
-        if (!ok) return sendJson(res, 404, { error: 'run not found' });
+        if (!ok) {
+          finishLog(404);
+          return sendJson(res, 404, { error: 'run not found' });
+        }
+        finishLog(200);
         return sendJson(res, 200, { accepted: true });
       }
       if (req.method === 'GET' && path.startsWith('/v1/runs/')) {
         const runId = decodeURIComponent(path.slice('/v1/runs/'.length));
         const view = orchestrator.getRunStatus(runId, tenantId);
-        if (!view) return sendJson(res, 404, { error: 'run not found' });
+        if (!view) {
+          finishLog(404);
+          return sendJson(res, 404, { error: 'run not found' });
+        }
+        finishLog(200);
         return sendJson(res, 200, toSnakeRunResult(view));
       }
 
-      // Audit
+      // Audit + Integrity Verification
+      if (req.method === 'GET' && path === '/v1/audit/verify') {
+        const report = orchestrator.verifyAuditChain();
+        finishLog(200);
+        return sendJson(res, 200, report);
+      }
       if (req.method === 'GET' && path === '/v1/audit') {
         const qTenant = parsed.searchParams.get('tenant_id');
         if (qTenant && qTenant !== tenantId) {
+          finishLog(403);
           return sendJson(res, 403, { error: 'forbidden: tenant mismatch' });
         }
         const runId = parsed.searchParams.get('run_id') ?? undefined;
         const limitRaw = parsed.searchParams.get('limit');
         const limit = limitRaw ? Number(limitRaw) : undefined;
         const entries = orchestrator.getAudit(runId, tenantId, limit);
-        return sendJson(res, 200, entries.map((e) => ({
-          at: e.at,
-          tenant_id: e.tenantId,
-          run_id: e.runId,
-          actor: e.actor,
-          event: e.event,
-          detail: e.detail,
-        })));
+        finishLog(200);
+        return sendJson(
+          res,
+          200,
+          entries.map((e) => ({
+            at: e.at,
+            tenant_id: e.tenantId,
+            run_id: e.runId,
+            actor: e.actor,
+            event: e.event,
+            detail: e.detail,
+            prev_hash: e.prevHash,
+            hash: e.hash,
+          })),
+        );
       }
 
-      // Service Map (supports both /v1/services/... and /api/services/... for frontend compatibility)
+      // Change Freezes & Principals Governance APIs
+      if (path === '/v1/change-freezes') {
+        if (req.method === 'GET') {
+          finishLog(200);
+          return sendJson(res, 200, { tenant_id: tenantId, frozen_cis: orchestrator.listChangeFreezes(tenantId) });
+        }
+        if (req.method === 'POST') {
+          const body = await readJsonBody<{ ci_id: string; frozen: boolean }>(req);
+          if (!body.ci_id) return sendJson(res, 400, { error: 'ci_id is required' });
+          orchestrator.setChangeFreeze(tenantId, body.ci_id, Boolean(body.frozen));
+          finishLog(200);
+          return sendJson(res, 200, { ci_id: body.ci_id, frozen: Boolean(body.frozen) });
+        }
+      }
+      if (path === '/v1/principals') {
+        if (req.method === 'GET') {
+          finishLog(200);
+          return sendJson(res, 200, orchestrator.listPrincipals(tenantId));
+        }
+        if (req.method === 'POST') {
+          const body = await readJsonBody<{ id: string; roles: string[] }>(req);
+          if (!body.id || !Array.isArray(body.roles)) {
+            return sendJson(res, 400, { error: 'id and roles array are required' });
+          }
+          const principal: Principal = { id: body.id, tenantId, roles: body.roles };
+          orchestrator.registerPrincipal(principal);
+          finishLog(201);
+          return sendJson(res, 201, principal);
+        }
+      }
+
+      // Service Map
       const servicePrefix = path.startsWith('/v1/services')
         ? '/v1/services'
         : path.startsWith('/api/services')
@@ -272,6 +459,7 @@ export function createITOMTSApp(cfg: ServerConfig = {}): ITOMTSApp {
 
       if (servicePrefix) {
         if (req.method === 'GET' && path === servicePrefix) {
+          finishLog(200);
           return sendJson(res, 200, { services: serviceMap.listServices() });
         }
         const rest = path.slice(servicePrefix.length + 1);
@@ -281,6 +469,7 @@ export function createITOMTSApp(cfg: ServerConfig = {}): ITOMTSApp {
           if (!ciId) return sendJson(res, 400, { error: 'ci_id query parameter is required' });
           const blast = serviceMap.getBlastRadius(serviceId, ciId);
           if (!blast) return sendJson(res, 404, { error: 'service not found' });
+          finishLog(200);
           return sendJson(res, 200, { blast_radius: blast, blastRadius: blast });
         }
         if (req.method === 'POST' && rest.endsWith('/health')) {
@@ -288,41 +477,79 @@ export function createITOMTSApp(cfg: ServerConfig = {}): ITOMTSApp {
           const update = await readJsonBody<HealthUpdate>(req);
           const view = serviceMap.applyHealthUpdate(serviceId, update);
           if (!view) return sendJson(res, 404, { error: 'service not found' });
+          publishSSE(tenantId, 'service-map.updated', view);
+          finishLog(200);
           return sendJson(res, 200, view);
         }
         if (req.method === 'GET' && rest && !rest.includes('/')) {
           const serviceId = decodeURIComponent(rest);
           const view = serviceMap.getView(serviceId);
           if (!view) return sendJson(res, 404, { error: 'service not found' });
+          finishLog(200);
           return sendJson(res, 200, view);
         }
       }
 
-      // Glue endpoint: receives correlated group from Go pipeline
+      // Glue Mappings & Correlation Handler
+      if (path === '/v1/glue/mappings') {
+        if (req.method === 'GET') {
+          finishLog(200);
+          return sendJson(res, 200, glue.listMappings());
+        }
+        if (req.method === 'POST') {
+          const m = await readJsonBody<RunbookMapping>(req);
+          if (!m.runbookId) return sendJson(res, 400, { error: 'runbookId is required' });
+          glue.addMapping(m);
+          finishLog(201);
+          return sendJson(res, 201, m);
+        }
+      }
+      if (req.method === 'POST' && path === '/v1/glue/cis') {
+        const body = await readJsonBody<{ ci_id: string } & CiMetadata>(req);
+        if (!body.ci_id || !body.ciClass) {
+          return sendJson(res, 400, { error: 'ci_id and ciClass are required' });
+        }
+        glue.registerCi(body.ci_id, {
+          ciClass: body.ciClass,
+          environment: body.environment ?? 'prod',
+          defaultParams: body.defaultParams,
+        });
+        finishLog(201);
+        return sendJson(res, 201, body);
+      }
       if (req.method === 'POST' && path === '/v1/glue/process-group') {
         const group = await readJsonBody<CorrelatedGroup>(req);
         if (group.tenant_id && group.tenant_id !== tenantId) {
+          finishLog(403);
           return sendJson(res, 403, { error: 'forbidden: tenant mismatch' });
         }
         group.tenant_id = tenantId;
         if (group.root_cause) {
-          serviceMap.clearRootCauses('checkout');
-          serviceMap.setRootCause('checkout', group.root_cause.ci_id, group.group_id, group.root_cause.score);
-          serviceMap.applyHealthUpdate('checkout', {
-            ciId: group.root_cause.ci_id,
-            health: group.root_cause.score >= 0.7 ? 'critical' : 'major',
-            openAlerts: Object.keys(group.alerts ?? {}).length || 1,
-            rootCause: { groupId: group.group_id, score: group.root_cause.score },
-          });
+          for (const svcId of serviceMap.listServices()) {
+            serviceMap.clearRootCauses(svcId);
+            serviceMap.setRootCause(svcId, group.root_cause.ci_id, group.group_id, group.root_cause.score);
+            const updatedView = serviceMap.applyHealthUpdate(svcId, {
+              ciId: group.root_cause.ci_id,
+              health: group.root_cause.score >= 0.7 ? 'critical' : 'major',
+              openAlerts: Object.keys(group.alerts ?? {}).length || 1,
+              rootCause: { groupId: group.group_id, score: group.root_cause.score },
+            });
+            if (updatedView) {
+              publishSSE(tenantId, 'service-map.updated', updatedView);
+            }
+          }
         }
         const runIds = await glue.processGroup(group);
+        finishLog(200);
         return sendJson(res, 200, { submitted_runs: runIds });
       }
 
+      finishLog(404);
       return sendJson(res, 404, { error: 'not found' });
     } catch (err) {
       const msg = (err as Error).message || 'bad request';
       const status = msg.includes('too large') ? 413 : msg.includes('not found') ? 404 : 400;
+      finishLog(status);
       return sendJson(res, status, { error: msg });
     }
   };
@@ -332,11 +559,17 @@ export function createITOMTSApp(cfg: ServerConfig = {}): ITOMTSApp {
     serviceMap,
     glue,
     handler,
-    shutdown: () => orchestrator.shutdown(),
+    shutdown: () => {
+      for (const sub of sseSubscribers) {
+        sub.res.end();
+      }
+      sseSubscribers.clear();
+      orchestrator.shutdown();
+    },
   };
 }
 
-function toSnakeRunResult(v: ReturnType<OrchestratorAPI['getRunStatus']> & object) {
+function toSnakeRunResult(v: NonNullable<ReturnType<OrchestratorAPI['getRunStatus']>>) {
   return {
     run_id: v.runId,
     tenant_id: v.tenantId,
@@ -350,6 +583,27 @@ function toSnakeRunResult(v: ReturnType<OrchestratorAPI['getRunStatus']> & objec
   };
 }
 
+function extractTraceId(req: http.IncomingMessage): string {
+  const tp = String(req.headers['traceparent'] ?? '').trim();
+  if (tp) {
+    const parts = tp.split('-');
+    if (parts.length >= 2 && parts[1].length === 32) return parts[1];
+  }
+  const x = String(req.headers['x-trace-id'] ?? '').trim();
+  if (x) return x;
+  return crypto.randomBytes(16).toString('hex');
+}
+
+function normalizePath(p: string): string {
+  if (p.startsWith('/v1/runs/') && p.endsWith('/approve')) return '/v1/runs/:id/approve';
+  if (p.startsWith('/v1/runs/')) return '/v1/runs/:id';
+  if (p.startsWith('/v1/runbooks/')) return '/v1/runbooks/:id';
+  if (p.startsWith('/v1/services/') && p.endsWith('/blast-radius')) return '/v1/services/:id/blast-radius';
+  if (p.startsWith('/v1/services/') && p.endsWith('/health')) return '/v1/services/:id/health';
+  if (p.startsWith('/v1/services/')) return '/v1/services/:id';
+  return p;
+}
+
 function setSecurityHeaders(res: http.ServerResponse, corsOrigin: string) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
@@ -357,8 +611,8 @@ function setSecurityHeaders(res: http.ServerResponse, corsOrigin: string) {
   res.setHeader('Cache-Control', 'no-store');
   if (corsOrigin) {
     res.setHeader('Access-Control-Allow-Origin', corsOrigin);
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-API-Key, X-Tenant-ID');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-API-Key, X-Tenant-ID, traceparent, X-Trace-ID');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
   }
 }
 
@@ -414,7 +668,7 @@ if (require.main === module) {
   srv.requestTimeout = 15000;
 
   srv.listen(port, () => {
-    console.log(`ITOM TypeScript API listening on :${port}`);
+    console.log(JSON.stringify({ level: 'info', msg: 'ITOM TypeScript API listening', port }));
   });
 
   const stop = () => {

@@ -11,26 +11,40 @@ const ICONS: Record<string, React.ElementType> = {
 
 interface ServiceMapProps {
   tenantId?: string;
+  refreshTick?: number;
 }
 
-function ServiceMap({ tenantId = 'default' }: ServiceMapProps) {
+function ServiceMap({ tenantId = 'default', refreshTick = 0 }: ServiceMapProps) {
+  const [services, setServices] = useState<string[]>(['checkout']);
+  const [serviceId, setServiceId] = useState<string>('checkout');
   const [nodes, setNodes] = useState<ServiceNode[]>([]);
   const [edges, setEdges] = useState<ServiceEdge[]>([]);
   const [blast, setBlast] = useState<string[]>([]);
   const [selectedCi, setSelectedCi] = useState<string | null>(null);
 
   useEffect(() => {
-    api.getView('checkout', tenantId).then((data) => {
+    api.listServices(tenantId).then((list) => {
+      setServices(list);
+      if (list.length > 0 && !list.includes(serviceId)) {
+        setServiceId(list[0]);
+      }
+    });
+  }, [tenantId, serviceId]);
+
+  useEffect(() => {
+    api.getView(serviceId, tenantId).then((data) => {
       setNodes(data.nodes);
       setEdges(data.edges);
       if (data.blastRadius && data.blastRadius.length > 0) {
         setBlast(data.blastRadius);
+      } else {
+        setBlast([]);
       }
     });
-  }, [tenantId]);
+  }, [serviceId, tenantId, refreshTick]);
 
   const handleBlastRadius = (ciId: string) => {
-    api.getBlastRadius('checkout', ciId, tenantId).then((ids) => setBlast(ids));
+    api.getBlastRadius(serviceId, ciId, tenantId).then((ids) => setBlast(ids));
     setSelectedCi(ciId);
   };
 
@@ -51,7 +65,21 @@ function ServiceMap({ tenantId = 'default' }: ServiceMapProps) {
   return (
     <div className="bg-white rounded-xl shadow border border-slate-200 p-6">
       <div className="flex items-center justify-between mb-6">
-        <h2 className="text-lg font-semibold">Service Map — Checkout</h2>
+        <div className="flex items-center gap-3">
+          <h2 className="text-lg font-semibold">Service Map</h2>
+          <select
+            value={serviceId}
+            onChange={(e) => {
+              setServiceId(e.target.value);
+              setSelectedCi(null);
+            }}
+            className="border border-slate-300 rounded px-2.5 py-1 text-xs font-medium text-slate-700 bg-white"
+          >
+            {services.map((s) => (
+              <option key={s} value={s}>{s}</option>
+            ))}
+          </select>
+        </div>
         <div className="flex gap-2">
           <button
             onClick={() => { setBlast([]); setSelectedCi(null); }}
@@ -63,10 +91,7 @@ function ServiceMap({ tenantId = 'default' }: ServiceMapProps) {
       </div>
 
       <div className="relative h-[600px] bg-slate-50 rounded-lg border border-slate-200 overflow-hidden">
-        <svg
-          className="absolute w-full h-full pointer-events-none"
-          style={{ top: 0, left: 0 }}
-        >
+        <svg className="absolute w-full h-full pointer-events-none" style={{ top: 0, left: 0 }}>
           <defs>
             <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto">
               <polygon points="0,0 10,3 0,6" fill="#94a3b8" />
@@ -76,8 +101,7 @@ function ServiceMap({ tenantId = 'default' }: ServiceMapProps) {
             const s = nodes.find((n) => n.id === e.source);
             const t = nodes.find((n) => n.id === e.target);
             if (!s || !t) return null;
-            const isBlast =
-              (blast.includes(e.source) && (blast.includes(e.target) || e.target === selectedCi));
+            const isBlast = blast.includes(e.source) && (blast.includes(e.target) || e.target === selectedCi);
             return (
               <line
                 key={e.id}

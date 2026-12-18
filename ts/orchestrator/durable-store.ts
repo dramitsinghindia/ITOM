@@ -5,6 +5,7 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { AuditEntry, Principal, Runbook } from './orchestrator';
+import { TopologyGraph } from '../service-map/topology-utils';
 
 export interface ChainedAuditEntry extends AuditEntry {
   prevHash: string;
@@ -33,6 +34,7 @@ export interface PersistedSnapshot {
   frozenCIs: string[];
   runHistory: Record<string, number[]>;
   runs: PersistedRunItem[];
+  serviceGraphs?: TopologyGraph[];
 }
 
 const GENESIS_HASH = '0'.repeat(64);

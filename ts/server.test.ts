@@ -154,7 +154,59 @@ async function main() {
     const prom = await reqJson(baseUrl, 'GET', '/metrics');
     check(prom.status === 200 && String(prom.data).includes('itom_audit_chain_valid 1'), 'prometheus metrics ok');
 
-    // 8. Glue process-group endpoint
+    // 8. Dynamic Service Map CRUD (PUT graph, POST node, POST edge, DELETE) + Glue auto-discovery
+    const billingPut = await reqJson(
+      baseUrl,
+      'PUT',
+      '/v1/services/billing',
+      { 'X-API-Key': 'key-t1' },
+      {
+        nodes: [{ id: 'svc-billing', name: 'Billing API', ciClass: 'service', health: 'healthy', openAlerts: 0 }],
+        edges: [],
+      },
+    );
+    check(billingPut.status === 200 && billingPut.data.nodes.length === 1, 'created billing map via PUT');
+    await reqJson(
+      baseUrl,
+      'POST',
+      '/v1/services/billing/nodes',
+      { 'X-API-Key': 'key-t1' },
+      { id: 'db-billing', name: 'Billing DB', ciClass: 'database' },
+    );
+    const edgeAdd = await reqJson(
+      baseUrl,
+      'POST',
+      '/v1/services/billing/edges',
+      { 'X-API-Key': 'key-t1' },
+      { id: 'be1', source: 'svc-billing', target: 'db-billing', relType: 'depends_on' },
+    );
+    check(edgeAdd.status === 200 && edgeAdd.data.edges.length === 1, 'added edge to billing map');
+    const brBilling = await reqJson(baseUrl, 'GET', '/v1/services/billing/blast-radius?ci_id=db-billing', { 'X-API-Key': 'key-t1' });
+    check(brBilling.data.blast_radius.includes('svc-billing'), 'dynamic billing blast radius works');
+
+    // Auto-discovery on glue process-group for unknown CIs
+    await reqJson(
+      baseUrl,
+      'POST',
+      '/v1/glue/process-group',
+      { 'X-API-Key': 'key-t1' },
+      {
+        group_id: 'g-disc-1',
+        tenant_id: 't1',
+        status: 'open',
+        opened_at: new Date().toISOString(),
+        last_activity_at: new Date().toISOString(),
+        root_cause: { ci_id: 'unknown-queue', score: 0.88, features: {} },
+        alerts: {
+          fp1: { ci_id: 'unknown-worker', severity: 'major', state: 'open' },
+          fp2: { ci_id: 'unknown-queue', severity: 'critical', state: 'open' },
+        },
+      },
+    );
+    const discView = await reqJson(baseUrl, 'GET', '/v1/services/discovered', { 'X-API-Key': 'key-t1' });
+    check(discView.status === 200 && discView.data.nodes.length === 2, 'auto-discovered unknown CIs into discovered map');
+
+    // 9. Glue process-group endpoint
     const glueRes = await reqJson(
       baseUrl,
       'POST',

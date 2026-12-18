@@ -172,6 +172,16 @@ func (d *DynamicCIStore) Bind(tenantID, node, ciID string) {
 	}
 }
 
+func (d *DynamicCIStore) Snapshot() map[string]string {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	cp := make(map[string]string, len(d.nodes))
+	for k, v := range d.nodes {
+		cp[k] = v
+	}
+	return cp
+}
+
 // ---------- MaintenanceChecker ----------
 
 // MaintenanceWindows holds active maintenance windows keyed by CI id.
@@ -293,6 +303,24 @@ func (d *DynamicTopo) ReplaceAll(next map[string][]string) {
 	d.mu.Lock()
 	d.edges = cp
 	d.mu.Unlock()
+}
+
+func (d *DynamicTopo) Merge(next map[string][]string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for k, deps := range next {
+		d.edges[k] = append([]string(nil), deps...)
+	}
+}
+
+func (d *DynamicTopo) Snapshot() map[string][]string {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	cp := make(map[string][]string, len(d.edges))
+	for k, v := range d.edges {
+		cp[k] = append([]string(nil), v...)
+	}
+	return cp
 }
 
 func (d *DynamicTopo) Dependencies(ctx context.Context, tenantID, ci string, maxHops int) (map[string]int, error) {

@@ -294,6 +294,17 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/AuditEntry'
+  /v1/topology:
+    get:
+      summary: Export live pipeline CMDB CI bindings and dependency edges
+      responses:
+        '200':
+          description: Current topology snapshot
+    post:
+      summary: Dynamically merge or replace pipeline CI bindings and dependency edges
+      responses:
+        '200':
+          description: Topology updated
   /v1/services/{serviceId}:
     get:
       summary: Get service map view
@@ -310,6 +321,41 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ServiceMapView'
+    put:
+      summary: Create or replace a dynamic service map graph
+      parameters:
+        - name: serviceId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Updated service map view
+  /v1/services/{serviceId}/nodes:
+    post:
+      summary: Upsert a CI node in a service map
+      parameters:
+        - name: serviceId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Updated service map view
+  /v1/services/{serviceId}/edges:
+    post:
+      summary: Add a dependency edge in a service map
+      parameters:
+        - name: serviceId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Updated service map view
   /v1/services/{serviceId}/blast-radius:
     get:
       summary: Get blast radius for a CI

@@ -45,12 +45,28 @@ function main() {
   });
   check(updatedNodes.find((n) => n.id === 'db-orders')!.health === 'healthy', 'health update applied');
 
-  // ServiceMapAPI
+  // ServiceMapAPI dynamic CRUD
   const api = new ServiceMapAPI();
   api.getOrCreate('checkout');
   check(api.listServices().includes('checkout'), 'service registered');
   check(api.getBlastRadius('missing', 'db-orders') === null, 'missing service returns null');
   check(blastRadius(graph.edges, 'svc-checkout').size === 0, 'top-level service has empty blast radius');
+
+  // Dynamic service creation, node upsert, edge add, and deletion
+  const billingView = api.putGraph('billing', {
+    serviceId: 'billing',
+    nodes: [{ id: 'svc-billing', name: 'Billing API', ciClass: 'service', health: 'healthy', openAlerts: 0 }],
+    edges: [],
+  });
+  check(billingView.nodes.length === 1, 'created dynamic billing service');
+  api.upsertNode('billing', { id: 'db-billing', name: 'Billing DB', ciClass: 'database', health: 'critical', openAlerts: 2 });
+  const afterEdge = api.addEdge('billing', { id: 'be1', source: 'svc-billing', target: 'db-billing', relType: 'depends_on' });
+  check(afterEdge.edges.length === 1, 'added dependency edge');
+  check(api.getBlastRadius('billing', 'db-billing')!.join(',') === 'svc-billing', 'dynamic blast radius computed');
+  api.removeEdge('billing', 'be1');
+  check(api.getView('billing')!.edges.length === 0, 'removed edge');
+  api.removeNode('billing', 'db-billing');
+  check(api.getView('billing')!.nodes.length === 1, 'removed node');
 
   console.log('all service-map checks passed');
 }

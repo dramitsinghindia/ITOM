@@ -37,6 +37,7 @@ type Server struct {
 	Producer      *MemProducer
 	ExtraProducer Producer // optional external producer (e.g. Kafka)
 	CIStore       *DynamicCIStore
+	TopoStore     *DynamicTopo
 	MaintStore    *DynamicMaintenance
 	Metrics       *MetricsRegistry
 	Stream        *SSEBroadcaster
@@ -117,12 +118,14 @@ func NewServer() *Server {
 	store := NewMemStore()
 	persistence := NewMemPersistence()
 	ciStore := NewDynamicCIStore(nil)
+	topoStore := NewDynamicTopo(nil)
 	maintStore := NewDynamicMaintenance()
 
 	s := &Server{
 		Persistence: persistence,
 		Producer:    producer,
 		CIStore:     ciStore,
+		TopoStore:   topoStore,
 		MaintStore:  maintStore,
 		Metrics:     NewMetricsRegistry(),
 		Stream:      NewSSEBroadcaster(),
@@ -138,7 +141,7 @@ func NewServer() *Server {
 		StaleAfter:    time.Hour,
 		FlapThreshold: 4,
 	}
-	s.Correlator = NewCorrelator(DefaultCorrelatorConfig(), MemTopo{}, nil, dispatcher)
+	s.Correlator = NewCorrelator(DefaultCorrelatorConfig(), topoStore, nil, dispatcher)
 	s.Gateway = &Gateway{
 		Tenants:     EnterpriseTenantResolver{DefaultTenant: "default"},
 		CIs:         ciStore,
@@ -245,6 +248,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("/v1/unbound-alerts/", s.handleUnboundBind)
 	mux.HandleFunc("/v1/maintenance", s.handleMaintenance)
 	mux.HandleFunc("/v1/maintenance/", s.handleMaintenanceDelete)
+	mux.HandleFunc("/v1/topology", s.handleTopology)
 	mux.HandleFunc("/v1/rca-feedback", s.handleListFeedback)
 	mux.HandleFunc("/v1/dlq", s.handleDLQ)
 	mux.HandleFunc("/v1/stream", s.handleStream)
@@ -669,6 +673,56 @@ func (s *Server) handleMaintenanceDelete(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeJSON(w, map[string]bool{"deleted": true})
+}
+
+func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
+	tenantID, err := s.Gateway.Tenants.Resolve(r)
+	if err != nil {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		var cis map[string]string
+		var edges map[string][]string
+		if s.CIStore != nil {
+			cis = s.CIStore.Snapshot()
+		}
+		if s.TopoStore != nil {
+			edges = s.TopoStore.Snapshot()
+		}
+		writeJSON(w, map[string]interface{}{"cis": cis, "edges": edges})
+	case http.MethodPost:
+		var req struct {
+			CIs []struct {
+				Node string `json:"node"`
+				CIID string `json:"ci_id"`
+			} `json:"cis"`
+			Edges   map[string][]string `json:"edges"`
+			Replace bool                `json:"replace"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes)).Decode(&req); err != nil {
+			http.Error(w, "invalid payload", http.StatusBadRequest)
+			return
+		}
+		if s.CIStore != nil {
+			for _, c := range req.CIs {
+				if c.Node != "" && c.CIID != "" {
+					s.CIStore.Bind(tenantID, c.Node, c.CIID)
+				}
+			}
+		}
+		if s.TopoStore != nil && len(req.Edges) > 0 {
+			if req.Replace {
+				s.TopoStore.ReplaceAll(req.Edges)
+			} else {
+				s.TopoStore.Merge(req.Edges)
+			}
+		}
+		writeJSON(w, map[string]bool{"updated": true})
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
 }
 
 func (s *Server) handleDLQ(w http.ResponseWriter, r *http.Request) {

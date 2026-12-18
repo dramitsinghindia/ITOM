@@ -43,6 +43,7 @@ services:
       - PORT=8081
       - TENANT_ID=default
       - POSTGRES_DSN=postgres://itom:itom@postgres:5432/itom
+      - PIPELINE_URL=http://itom-pipeline:8080
       - DATA_DIR=/app/data
     volumes:
       - itom-orchestrator-data:/app/data

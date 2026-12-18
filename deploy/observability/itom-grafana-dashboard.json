@@ -1,38 +1,58 @@
 {
+  "id": null,
+  "uid": "itom-enterprise",
   "title": "ITOM Enterprise Operations",
+  "tags": ["itom", "enterprise"],
+  "timezone": "browser",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
+  "refresh": "10s",
+  "time": { "from": "now-30m", "to": "now" },
   "panels": [
     {
       "id": 1,
       "type": "stat",
       "title": "Ingested Raw Events",
-      "targets": [{ "expr": "itom_events_ingested_total" }],
-      "gridPos": { "x": 0, "y": 0, "w": 6, "h": 4 }
+      "targets": [{ "expr": "itom_events_ingested_total", "legendFormat": "raw" }],
+      "gridPos": { "x": 0, "y": 0, "w": 4, "h": 4 }
     },
     {
       "id": 2,
       "type": "stat",
-      "title": "Active Correlated Groups",
-      "targets": [{ "expr": "itom_groups_active" }],
-      "gridPos": { "x": 6, "y": 0, "w": 6, "h": 4 }
+      "title": "Deduped Alerts Emitted",
+      "targets": [{ "expr": "itom_alerts_deduped_total", "legendFormat": "deduped" }],
+      "gridPos": { "x": 4, "y": 0, "w": 4, "h": 4 }
     },
     {
       "id": 3,
       "type": "stat",
-      "title": "Runs Pending Approval",
-      "targets": [{ "expr": "itom_runs_pending_approval" }],
-      "gridPos": { "x": 12, "y": 0, "w": 6, "h": 4 }
+      "title": "Active Correlated Groups",
+      "targets": [{ "expr": "itom_groups_active", "legendFormat": "groups" }],
+      "gridPos": { "x": 8, "y": 0, "w": 4, "h": 4 }
     },
     {
       "id": 4,
       "type": "stat",
-      "title": "Audit Chain Integrity",
-      "targets": [{ "expr": "itom_audit_chain_valid" }],
-      "gridPos": { "x": 18, "y": 0, "w": 6, "h": 4 }
+      "title": "Total Runbook Runs",
+      "targets": [{ "expr": "itom_runs_total", "legendFormat": "runs" }],
+      "gridPos": { "x": 12, "y": 0, "w": 4, "h": 4 }
     },
     {
       "id": 5,
+      "type": "stat",
+      "title": "Runs Pending Approval",
+      "targets": [{ "expr": "itom_runs_pending_approval", "legendFormat": "pending" }],
+      "gridPos": { "x": 16, "y": 0, "w": 4, "h": 4 }
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "Audit Chain Integrity",
+      "targets": [{ "expr": "itom_audit_chain_valid", "legendFormat": "valid" }],
+      "gridPos": { "x": 20, "y": 0, "w": 4, "h": 4 }
+    },
+    {
+      "id": 7,
       "type": "timeseries",
       "title": "Pipeline Ingestion vs Deduplication Rate",
       "targets": [
@@ -40,7 +60,17 @@
         { "expr": "rate(itom_alerts_deduped_total[1m])", "legendFormat": "deduped alerts/s" },
         { "expr": "rate(itom_alerts_suppressed_total[1m])", "legendFormat": "suppressed/s" }
       ],
-      "gridPos": { "x": 0, "y": 4, "w": 24, "h": 8 }
+      "gridPos": { "x": 0, "y": 4, "w": 12, "h": 7 }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Webhook Deliveries & HTTP Requests",
+      "targets": [
+        { "expr": "itom_webhook_deliveries_total", "legendFormat": "webhook {{status}}" },
+        { "expr": "sum by (path) (itom_http_requests_total)", "legendFormat": "pipeline {{path}}" }
+      ],
+      "gridPos": { "x": 12, "y": 4, "w": 12, "h": 7 }
     }
   ]
 }

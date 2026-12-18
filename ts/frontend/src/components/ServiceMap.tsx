@@ -1,5 +1,5 @@
-import { useState, useEffect } from 'react';
-import { Database, Server, Cpu, Wifi, AlertCircle } from 'lucide-react';
+import { useState, useEffect, useCallback } from 'react';
+import { Database, Server, Cpu, Wifi, AlertCircle, Plus, Pencil, Trash2 } from 'lucide-react';
 import api, { ServiceNode, ServiceEdge } from '../services/api';
 
 const ICONS: Record<string, React.ElementType> = {
@@ -21,32 +21,126 @@ function ServiceMap({ tenantId = 'default', refreshTick = 0 }: ServiceMapProps) 
   const [edges, setEdges] = useState<ServiceEdge[]>([]);
   const [blast, setBlast] = useState<string[]>([]);
   const [selectedCi, setSelectedCi] = useState<string | null>(null);
+  const [editMode, setEditMode] = useState<boolean>(false);
+  const [newServiceId, setNewServiceId] = useState<string>('');
+  const [nodeId, setNodeId] = useState<string>('');
+  const [nodeName, setNodeName] = useState<string>('');
+  const [nodeClass, setNodeClass] = useState<string>('service');
+  const [edgeSource, setEdgeSource] = useState<string>('');
+  const [edgeTarget, setEdgeTarget] = useState<string>('');
+  const [edgeRel, setEdgeRel] = useState<string>('depends_on');
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+
+  const loadServices = useCallback(async () => {
+    const list = await api.listServices(tenantId);
+    setServices(list);
+    return list;
+  }, [tenantId]);
 
   useEffect(() => {
-    api.listServices(tenantId).then((list) => {
-      setServices(list);
+    loadServices().then((list) => {
       if (list.length > 0 && !list.includes(serviceId)) {
         setServiceId(list[0]);
       }
     });
-  }, [tenantId, serviceId]);
+  }, [loadServices, serviceId]);
 
   useEffect(() => {
     if (refreshTick < 0) return;
     api.getView(serviceId, tenantId).then((data) => {
       setNodes(data.nodes);
       setEdges(data.edges);
-      if (data.blastRadius && data.blastRadius.length > 0) {
-        setBlast(data.blastRadius);
-      } else {
-        setBlast([]);
-      }
+      setBlast(data.blastRadius && data.blastRadius.length > 0 ? data.blastRadius : []);
     });
   }, [serviceId, tenantId, refreshTick]);
+
+  const applyView = (data: { nodes: ServiceNode[]; edges: ServiceEdge[]; blastRadius?: string[] }) => {
+    setNodes(data.nodes);
+    setEdges(data.edges);
+    setBlast(data.blastRadius ?? []);
+  };
 
   const handleBlastRadius = (ciId: string) => {
     api.getBlastRadius(serviceId, ciId, tenantId).then((ids) => setBlast(ids));
     setSelectedCi(ciId);
+  };
+
+  const handleCreateService = async () => {
+    const id = newServiceId.trim().toLowerCase().replace(/[^a-z0-9-_]/g, '-');
+    if (!id) return;
+    try {
+      const view = await api.putServiceGraph(
+        tenantId,
+        id,
+        [{ id: `svc-${id}`, name: `${id} Service`, ciClass: 'service', environment: 'prod', health: 'healthy', openAlerts: 0 }],
+        [],
+      );
+      await loadServices();
+      setServiceId(id);
+      applyView(view);
+      setNewServiceId('');
+      setSelectedCi(null);
+      setStatusMsg(`Created service map '${id}'`);
+    } catch (e) {
+      setStatusMsg(`Create failed: ${(e as Error).message}`);
+    }
+  };
+
+  const handleAddNode = async () => {
+    if (!nodeId.trim()) return;
+    try {
+      const view = await api.upsertServiceNode(tenantId, serviceId, {
+        id: nodeId.trim(),
+        name: nodeName.trim() || nodeId.trim(),
+        ciClass: nodeClass,
+        environment: 'prod',
+        health: 'healthy',
+      });
+      applyView(view);
+      setNodeId('');
+      setNodeName('');
+      setStatusMsg(`Saved CI '${nodeId.trim()}' on '${serviceId}'`);
+    } catch (e) {
+      setStatusMsg(`Save node failed: ${(e as Error).message}`);
+    }
+  };
+
+  const handleAddEdge = async () => {
+    if (!edgeSource.trim() || !edgeTarget.trim()) return;
+    try {
+      const view = await api.addServiceEdge(tenantId, serviceId, {
+        source: edgeSource.trim(),
+        target: edgeTarget.trim(),
+        relType: edgeRel,
+      });
+      applyView(view);
+      setEdgeSource('');
+      setEdgeTarget('');
+      setStatusMsg(`Added edge ${edgeSource.trim()} → ${edgeTarget.trim()}`);
+    } catch (e) {
+      setStatusMsg(`Add edge failed: ${(e as Error).message}`);
+    }
+  };
+
+  const handleDeleteSelectedNode = async () => {
+    if (!selectedCi) return;
+    try {
+      const view = await api.deleteServiceNode(tenantId, serviceId, selectedCi);
+      applyView(view);
+      setStatusMsg(`Removed CI '${selectedCi}'`);
+      setSelectedCi(null);
+    } catch (e) {
+      setStatusMsg(`Delete failed: ${(e as Error).message}`);
+    }
+  };
+
+  const handleDeleteEdge = async (edgeId: string) => {
+    try {
+      const view = await api.deleteServiceEdge(tenantId, serviceId, edgeId);
+      applyView(view);
+    } catch (e) {
+      setStatusMsg(`Delete edge failed: ${(e as Error).message}`);
+    }
   };
 
   const healthColor = (health: string) => {
@@ -60,12 +154,14 @@ function ServiceMap({ tenantId = 'default', refreshTick = 0 }: ServiceMapProps) 
     }
   };
 
-  const offsetX = 320;
-  const offsetY = 60;
+  const minX = nodes.length > 0 ? Math.min(...nodes.map((n) => n.x)) : 0;
+  const maxX = nodes.length > 0 ? Math.max(...nodes.map((n) => n.x)) : 0;
+  const offsetX = Math.max(80, 420 - (minX + maxX) / 2);
+  const offsetY = 50;
 
   return (
     <div className="bg-white rounded-xl shadow border border-slate-200 p-6">
-      <div className="flex items-center justify-between mb-6">
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
         <div className="flex items-center gap-3">
           <h2 className="text-lg font-semibold">Service Map</h2>
           <select
@@ -81,7 +177,15 @@ function ServiceMap({ tenantId = 'default', refreshTick = 0 }: ServiceMapProps) 
             ))}
           </select>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            onClick={() => setEditMode(!editMode)}
+            className={`flex items-center gap-1 px-3 py-1 text-xs rounded border ${
+              editMode ? 'bg-blue-600 text-white border-blue-600' : 'border-slate-300 hover:bg-slate-50'
+            }`}
+          >
+            <Pencil className="h-3.5 w-3.5" /> {editMode ? 'Close Editor' : 'Edit Topology'}
+          </button>
           <button
             onClick={() => { setBlast([]); setSelectedCi(null); }}
             className="px-3 py-1 text-xs border border-slate-300 rounded hover:bg-slate-50"
@@ -91,7 +195,107 @@ function ServiceMap({ tenantId = 'default', refreshTick = 0 }: ServiceMapProps) 
         </div>
       </div>
 
-      <div className="relative h-[600px] bg-slate-50 rounded-lg border border-slate-200 overflow-hidden">
+      {statusMsg && (
+        <div className="mb-4 p-2.5 rounded bg-slate-100 text-xs font-mono text-slate-800">{statusMsg}</div>
+      )}
+
+      {editMode && (
+        <div className="mb-4 p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-semibold text-slate-700 w-24">New Service:</span>
+            <input
+              value={newServiceId}
+              onChange={(e) => setNewServiceId(e.target.value)}
+              placeholder="e.g. billing"
+              className="border border-slate-300 rounded px-2 py-1 text-xs w-40 bg-white"
+            />
+            <button
+              onClick={handleCreateService}
+              className="flex items-center gap-1 px-2.5 py-1 bg-slate-900 text-white text-xs rounded hover:bg-slate-800"
+            >
+              <Plus className="h-3 w-3" /> Create Service
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-semibold text-slate-700 w-24">Upsert CI:</span>
+            <input
+              value={nodeId}
+              onChange={(e) => setNodeId(e.target.value)}
+              placeholder="CI id (e.g. db-billing)"
+              className="border border-slate-300 rounded px-2 py-1 text-xs w-40 bg-white"
+            />
+            <input
+              value={nodeName}
+              onChange={(e) => setNodeName(e.target.value)}
+              placeholder="Display name"
+              className="border border-slate-300 rounded px-2 py-1 text-xs w-40 bg-white"
+            />
+            <select
+              value={nodeClass}
+              onChange={(e) => setNodeClass(e.target.value)}
+              className="border border-slate-300 rounded px-2 py-1 text-xs bg-white"
+            >
+              <option value="service">service</option>
+              <option value="database">database</option>
+              <option value="host">host</option>
+            </select>
+            <button
+              onClick={handleAddNode}
+              className="flex items-center gap-1 px-2.5 py-1 bg-blue-600 text-white text-xs rounded hover:bg-blue-700"
+            >
+              <Plus className="h-3 w-3" /> Save Node
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-semibold text-slate-700 w-24">Add Edge:</span>
+            <input
+              value={edgeSource}
+              onChange={(e) => setEdgeSource(e.target.value)}
+              placeholder="source CI"
+              className="border border-slate-300 rounded px-2 py-1 text-xs w-36 bg-white"
+            />
+            <span className="text-xs text-slate-400">→</span>
+            <input
+              value={edgeTarget}
+              onChange={(e) => setEdgeTarget(e.target.value)}
+              placeholder="target dependency"
+              className="border border-slate-300 rounded px-2 py-1 text-xs w-36 bg-white"
+            />
+            <select
+              value={edgeRel}
+              onChange={(e) => setEdgeRel(e.target.value)}
+              className="border border-slate-300 rounded px-2 py-1 text-xs bg-white"
+            >
+              <option value="depends_on">depends_on</option>
+              <option value="runs_on">runs_on</option>
+              <option value="connects_to">connects_to</option>
+            </select>
+            <button
+              onClick={handleAddEdge}
+              className="flex items-center gap-1 px-2.5 py-1 bg-indigo-600 text-white text-xs rounded hover:bg-indigo-700"
+            >
+              <Plus className="h-3 w-3" /> Add Edge
+            </button>
+          </div>
+
+          {edges.length > 0 && (
+            <div className="pt-2 border-t border-slate-200 flex flex-wrap gap-2">
+              {edges.map((e) => (
+                <span key={e.id} className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-white border border-slate-200 text-[11px] font-mono">
+                  {e.source} → {e.target}
+                  <button onClick={() => handleDeleteEdge(e.id)} className="text-red-500 hover:text-red-700" title="Remove edge">
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      <div className="relative h-[600px] bg-slate-50 rounded-lg border border-slate-200 overflow-auto">
         <svg className="absolute w-full h-full pointer-events-none" style={{ top: 0, left: 0 }}>
           <defs>
             <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto">
@@ -156,15 +360,25 @@ function ServiceMap({ tenantId = 'default', refreshTick = 0 }: ServiceMapProps) 
       </div>
 
       {selectedCi && (
-        <div className="mt-4 p-4 bg-amber-50 border border-amber-200 rounded-lg">
-          <h3 className="text-sm font-semibold text-amber-800 flex items-center gap-2">
-            <AlertCircle className="h-4 w-4" /> Blast radius from {selectedCi}
-          </h3>
-          <p className="text-sm text-amber-700 mt-1">
-            {blast.length === 0
-              ? 'No downstream dependents.'
-              : `${blast.length} CI(s) would be affected: ${blast.join(', ')}`}
-          </p>
+        <div className="mt-4 p-4 bg-amber-50 border border-amber-200 rounded-lg flex items-center justify-between gap-4">
+          <div>
+            <h3 className="text-sm font-semibold text-amber-800 flex items-center gap-2">
+              <AlertCircle className="h-4 w-4" /> Blast radius from {selectedCi}
+            </h3>
+            <p className="text-sm text-amber-700 mt-1">
+              {blast.length === 0
+                ? 'No downstream dependents.'
+                : `${blast.length} CI(s) would be affected: ${blast.join(', ')}`}
+            </p>
+          </div>
+          {editMode && (
+            <button
+              onClick={handleDeleteSelectedNode}
+              className="flex items-center gap-1 px-3 py-1.5 bg-red-600 text-white text-xs rounded hover:bg-red-700"
+            >
+              <Trash2 className="h-3.5 w-3.5" /> Delete {selectedCi}
+            </button>
+          )}
         </div>
       )}
     </div>

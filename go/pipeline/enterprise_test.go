@@ -263,3 +263,34 @@ func TestRS256JWKSAndRateLimiterAndRedaction(t *testing.T) {
 		t.Fatalf("expected 429 with Retry-After, got %d", rec2.Code)
 	}
 }
+
+func TestDynamicTopologyEndpoint(t *testing.T) {
+	s := NewServer()
+	handler := s.Routes()
+
+	topoBody := `{"cis":[{"node":"billing-web-01","ci_id":"svc-billing"},{"node":"billing-db-01","ci_id":"db-billing"}],"edges":{"svc-billing":["db-billing"]}}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/topology", strings.NewReader(topoBody))
+	req.Header.Set("X-Tenant-ID", "t1")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /v1/topology got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	evBody, _ := json.Marshal([]Event{
+		{SourceSys: "prometheus", Node: "billing-web-01", CheckName: "Latency", EventClass: "latency", Severity: SevMajor, ObservedAt: t0.Add(5 * time.Second)},
+		{SourceSys: "zabbix", Node: "billing-db-01", CheckName: "Down", EventClass: "availability", Severity: SevCritical, ObservedAt: t0},
+	})
+	evReq := httptest.NewRequest(http.MethodPost, "/v1/events", bytes.NewReader(evBody))
+	evReq.Header.Set("X-Tenant-ID", "t1")
+	evRec := httptest.NewRecorder()
+	handler.ServeHTTP(evRec, evReq)
+	if evRec.Code != http.StatusAccepted {
+		t.Fatalf("events got %d", evRec.Code)
+	}
+
+	groups, _ := s.Persistence.ListGroups(context.Background(), "t1")
+	if len(groups) != 1 || groups[0].RootCause == nil || groups[0].RootCause.CIID != "db-billing" {
+		t.Fatalf("expected dynamic topology correlation to identify db-billing, got %+v", groups)
+	}
+}

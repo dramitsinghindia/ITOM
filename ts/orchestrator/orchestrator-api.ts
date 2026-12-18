@@ -13,6 +13,7 @@ import {
 import { InMemoryRuntime, FakeRuntimeOptions } from './runtime';
 import { ChainedAuditEntry, PersistedSnapshot } from './durable-store';
 import { PostgresOrchestratorStore } from './postgres-store';
+import { TopologyGraph } from '../service-map/topology-utils';
 
 interface RunbookStore {
   [id: string]: Runbook;
@@ -52,6 +53,7 @@ export class OrchestratorAPI {
   private listeners: Set<RunEventListener> = new Set();
   private pgStore?: PostgresOrchestratorStore;
   private shuttingDown = false;
+  private serviceGraphsProvider?: () => TopologyGraph[];
   public readonly runtime: InMemoryRuntime;
 
   constructor(opts: OrchestratorAPIOptions = { asyncApprovals: true, useWallClock: true }) {
@@ -64,6 +66,15 @@ export class OrchestratorAPI {
       this.applySnapshot(snap);
     }
   }
+
+  attachServiceGraphsProvider(provider: () => TopologyGraph[]): void {
+    this.serviceGraphsProvider = provider;
+  }
+
+  getRestoredServiceGraphs(): TopologyGraph[] {
+    return this.restoredServiceGraphs;
+  }
+  private restoredServiceGraphs: TopologyGraph[] = [];
 
   /** Initializes optional PostgreSQL store and resumes any pending workflows. */
   async init(): Promise<void> {
@@ -88,6 +99,9 @@ export class OrchestratorAPI {
     }
     this.runtime.importAllFreezes(snap.frozenCIs ?? []);
     this.runtime.importRunHistory(snap.runHistory ?? {});
+    if (snap.serviceGraphs && snap.serviceGraphs.length > 0) {
+      this.restoredServiceGraphs = snap.serviceGraphs;
+    }
     for (const r of snap.runs ?? []) {
       const rb = this.runbooks[r.runbookId];
       if (!rb) continue;
@@ -142,6 +156,7 @@ export class OrchestratorAPI {
       principals: this.runtime.listPrincipals(),
       frozenCIs: this.runtime.exportAllFreezes(),
       runHistory: this.runtime.exportRunHistory(),
+      serviceGraphs: this.serviceGraphsProvider ? this.serviceGraphsProvider() : this.restoredServiceGraphs,
       runs: Array.from(this.runs.values()).map((rec) => {
         const view = this.toStatusView(rec);
         return {
@@ -161,6 +176,10 @@ export class OrchestratorAPI {
         };
       }),
     };
+  }
+
+  saveStateSnapshot(): void {
+    this.persistSnapshot();
   }
 
   private persistSnapshot(): void {

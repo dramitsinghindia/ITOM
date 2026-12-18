@@ -7,3 +7,4 @@ export {
   type ServiceMapView,
 } from './service-map';
 export { ServiceMapAPI } from './service-map-api';
+export type { Health, CiSummary, CiEdge, TopologyGraph, HealthUpdate } from './topology-utils';

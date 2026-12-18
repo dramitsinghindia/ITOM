@@ -196,6 +196,67 @@ class ApiService {
     }
   }
 
+  async putServiceGraph(
+    tenantId: string,
+    serviceId: string,
+    nodes: Array<{ id: string; name: string; ciClass: string; environment?: string; health?: string; openAlerts?: number }>,
+    edges: ServiceEdge[],
+  ): Promise<ServiceViewResponse> {
+    const res = await fetch(`${this.orchestratorUrl}/v1/services/${encodeURIComponent(serviceId)}`, {
+      method: 'PUT',
+      headers: this.headers(tenantId),
+      body: JSON.stringify({ nodes, edges }),
+    });
+    if (!res.ok) throw new Error('failed to save service graph');
+    return (await res.json()) as ServiceViewResponse;
+  }
+
+  async upsertServiceNode(
+    tenantId: string,
+    serviceId: string,
+    node: { id: string; name: string; ciClass: string; environment?: string; health?: string },
+  ): Promise<ServiceViewResponse> {
+    const res = await fetch(`${this.orchestratorUrl}/v1/services/${encodeURIComponent(serviceId)}/nodes`, {
+      method: 'POST',
+      headers: this.headers(tenantId),
+      body: JSON.stringify(node),
+    });
+    if (!res.ok) throw new Error('failed to upsert node');
+    return (await res.json()) as ServiceViewResponse;
+  }
+
+  async deleteServiceNode(tenantId: string, serviceId: string, ciId: string): Promise<ServiceViewResponse> {
+    const res = await fetch(
+      `${this.orchestratorUrl}/v1/services/${encodeURIComponent(serviceId)}/nodes/${encodeURIComponent(ciId)}`,
+      { method: 'DELETE', headers: this.headers(tenantId) },
+    );
+    if (!res.ok) throw new Error('failed to delete node');
+    return (await res.json()) as ServiceViewResponse;
+  }
+
+  async addServiceEdge(
+    tenantId: string,
+    serviceId: string,
+    edge: { source: string; target: string; relType: string },
+  ): Promise<ServiceViewResponse> {
+    const res = await fetch(`${this.orchestratorUrl}/v1/services/${encodeURIComponent(serviceId)}/edges`, {
+      method: 'POST',
+      headers: this.headers(tenantId),
+      body: JSON.stringify(edge),
+    });
+    if (!res.ok) throw new Error('failed to add edge');
+    return (await res.json()) as ServiceViewResponse;
+  }
+
+  async deleteServiceEdge(tenantId: string, serviceId: string, edgeId: string): Promise<ServiceViewResponse> {
+    const res = await fetch(
+      `${this.orchestratorUrl}/v1/services/${encodeURIComponent(serviceId)}/edges/${encodeURIComponent(edgeId)}`,
+      { method: 'DELETE', headers: this.headers(tenantId) },
+    );
+    if (!res.ok) throw new Error('failed to delete edge');
+    return (await res.json()) as ServiceViewResponse;
+  }
+
   async getGroups(tenantId = 'default'): Promise<AlertGroup[]> {
     try {
       const res = await fetch(`${this.pipelineUrl}/v1/groups?tenant_id=${encodeURIComponent(tenantId)}`, {

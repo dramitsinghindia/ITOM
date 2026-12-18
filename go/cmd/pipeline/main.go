@@ -79,6 +79,7 @@ func main() {
 		"ci-db":        {"ci-host"},
 		"ci-host":      {},
 	})
+	s.TopoStore = dynTopo
 	s.Correlator.Topo = dynTopo
 	s.Correlator.Changes = pipeline.RecentChanges{
 		"ci-db":     time.Now().Add(-10 * time.Minute),

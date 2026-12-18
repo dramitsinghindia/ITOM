@@ -1,6 +1,6 @@
 // ts/service-map/service-map.ts - service map business logic on top of
-// topology-utils. Computes blast radius, layouts, and health summaries for
-// visualization.
+// topology-utils. Computes blast radius, layouts, health summaries, and supports
+// dynamic topology mutations (node/edge CRUD).
 
 import {
   Health,
@@ -36,7 +36,76 @@ export class ServiceMap {
   private graph: TopologyGraph;
 
   constructor(graph: TopologyGraph) {
-    this.graph = graph;
+    this.graph = {
+      serviceId: graph.serviceId,
+      nodes: graph.nodes.map((n) => ({ ...n })),
+      edges: graph.edges.map((e) => ({ ...e })),
+    };
+  }
+
+  getGraph(): TopologyGraph {
+    return {
+      serviceId: this.graph.serviceId,
+      nodes: this.graph.nodes.map((n) => ({ ...n, rootCause: n.rootCause ? { ...n.rootCause } : undefined })),
+      edges: this.graph.edges.map((e) => ({ ...e })),
+    };
+  }
+
+  upsertNode(node: CiSummary): ServiceMapView {
+    const idx = this.graph.nodes.findIndex((n) => n.id === node.id);
+    if (idx >= 0) {
+      this.graph.nodes[idx] = { ...this.graph.nodes[idx], ...node };
+    } else {
+      this.graph.nodes.push({ ...node });
+    }
+    return this.getView();
+  }
+
+  removeNode(ciId: string): boolean {
+    const before = this.graph.nodes.length;
+    this.graph.nodes = this.graph.nodes.filter((n) => n.id !== ciId);
+    this.graph.edges = this.graph.edges.filter((e) => e.source !== ciId && e.target !== ciId);
+    return this.graph.nodes.length !== before;
+  }
+
+  addEdge(edge: CiEdge): ServiceMapView {
+    if (edge.source === edge.target) {
+      throw new Error('self-referential dependency edge is not allowed');
+    }
+    const ensureNode = (id: string) => {
+      if (!this.graph.nodes.some((n) => n.id === id)) {
+        this.graph.nodes.push({
+          id,
+          name: id,
+          ciClass: 'service',
+          environment: 'prod',
+          health: 'unknown',
+          openAlerts: 0,
+        });
+      }
+    };
+    ensureNode(edge.source);
+    ensureNode(edge.target);
+
+    const idx = this.graph.edges.findIndex(
+      (e) => e.id === edge.id || (e.source === edge.source && e.target === edge.target && e.relType === edge.relType),
+    );
+    if (idx >= 0) {
+      this.graph.edges[idx] = { ...edge };
+    } else {
+      this.graph.edges.push({ ...edge });
+    }
+    return this.getView();
+  }
+
+  removeEdge(edgeId: string): boolean {
+    const before = this.graph.edges.length;
+    this.graph.edges = this.graph.edges.filter((e) => e.id !== edgeId);
+    return this.graph.edges.length !== before;
+  }
+
+  hasNode(ciId: string): boolean {
+    return this.graph.nodes.some((n) => n.id === ciId);
   }
 
   getView(): ServiceMapView {

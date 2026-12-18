@@ -9,7 +9,7 @@ import { OrchestratorAPI } from './orchestrator/orchestrator-api';
 import { Principal, Runbook, RunRequest, Decision } from './orchestrator/orchestrator';
 import { signRunbook, signRunbookEd25519 } from './orchestrator/runtime';
 import { ServiceMapAPI } from './service-map/service-map-api';
-import { HealthUpdate } from './service-map/topology-utils';
+import { CiEdge, CiSummary, Health, HealthUpdate, TopologyGraph } from './service-map/topology-utils';
 import { PipelineOrchestratorGlue, CorrelatedGroup, RunbookMapping, CiMetadata } from './glue/pipeline-orchestrator-glue';
 import { authenticateRequest, JWKSStore } from './auth';
 import { OTLPExporter } from './otlp';
@@ -34,6 +34,7 @@ export interface ServerConfig {
   collectorUrl?: string;
   notificationWebhookUrl?: string;
   allowPrivateWebhooks?: boolean;
+  pipelineUrl?: string;
 }
 
 export interface ITOMTSApp {
@@ -83,19 +84,50 @@ export function createITOMTSApp(cfg: ServerConfig = {}): ITOMTSApp {
     },
   });
   const serviceMap = new ServiceMapAPI();
-  serviceMap.getOrCreate('checkout');
-  serviceMap.getOrCreate('payments', {
-    serviceId: 'payments',
-    nodes: [
-      { id: 'svc-payments', name: 'Payments API', ciClass: 'service', environment: 'prod', health: 'healthy', openAlerts: 0 },
-      { id: 'redis-session', name: 'Session Redis', ciClass: 'database', environment: 'prod', health: 'healthy', openAlerts: 0 },
-      { id: 'host-pay1', name: 'pay1.host.internal', ciClass: 'host', environment: 'prod', health: 'healthy', openAlerts: 0 },
-    ],
-    edges: [
-      { id: 'pe1', source: 'svc-payments', target: 'redis-session', relType: 'depends_on' },
-      { id: 'pe2', source: 'redis-session', target: 'host-pay1', relType: 'runs_on' },
-    ],
-  });
+  const restoredGraphs = orchestrator.getRestoredServiceGraphs();
+  if (restoredGraphs.length > 0) {
+    serviceMap.importGraphs(restoredGraphs);
+  } else {
+    serviceMap.getOrCreate('checkout');
+    serviceMap.getOrCreate('payments', {
+      serviceId: 'payments',
+      nodes: [
+        { id: 'svc-payments', name: 'Payments API', ciClass: 'service', environment: 'prod', health: 'healthy', openAlerts: 0 },
+        { id: 'redis-session', name: 'Session Redis', ciClass: 'database', environment: 'prod', health: 'healthy', openAlerts: 0 },
+        { id: 'host-pay1', name: 'pay1.host.internal', ciClass: 'host', environment: 'prod', health: 'healthy', openAlerts: 0 },
+      ],
+      edges: [
+        { id: 'pe1', source: 'svc-payments', target: 'redis-session', relType: 'depends_on' },
+        { id: 'pe2', source: 'redis-session', target: 'host-pay1', relType: 'runs_on' },
+      ],
+    });
+  }
+  orchestrator.attachServiceGraphsProvider(() => serviceMap.exportGraphs());
+  serviceMap.onChange(() => orchestrator.saveStateSnapshot());
+
+  const pipelineSyncUrl = cfg.pipelineUrl ?? process.env.PIPELINE_URL ?? '';
+  const syncTopologyToPipeline = (tenantId: string) => {
+    if (!pipelineSyncUrl) return;
+    const edges: Record<string, string[]> = {};
+    const cis: Array<{ node: string; ci_id: string }> = [];
+    for (const g of serviceMap.exportGraphs()) {
+      for (const n of g.nodes) {
+        cis.push({ node: n.id, ci_id: n.id });
+        if (!edges[n.id]) edges[n.id] = [];
+      }
+      for (const e of g.edges) {
+        if (!edges[e.source]) edges[e.source] = [];
+        if (!edges[e.source].includes(e.target)) edges[e.source].push(e.target);
+      }
+    }
+    const headers: Record<string, string> = { 'Content-Type': 'application/json', 'X-Tenant-ID': tenantId };
+    if (internalWebhookKey) headers['X-API-Key'] = internalWebhookKey;
+    fetch(`${pipelineSyncUrl.replace(/\/$/, '')}/v1/topology`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ cis, edges, replace: false }),
+    }).catch(() => {});
+  };
 
   const glue = new PipelineOrchestratorGlue(orchestrator);
 
@@ -219,7 +251,7 @@ export function createITOMTSApp(cfg: ServerConfig = {}): ITOMTSApp {
     const finishLog = (status: number) => {
       const end = Date.now();
       const norm = normalizePath(path);
-      const key = `${req.method ?? 'GET'}:${norm}:${status}`;
+      const key = `${req.method ?? 'GET'}|${norm}|${status}`;
       httpRequests.set(key, (httpRequests.get(key) ?? 0) + 1);
       if (tracer && path !== '/v1/health' && path !== '/v1/ready' && path !== '/metrics') {
         tracer.emitSpan(traceId, `${req.method ?? 'GET'} ${norm}`, start, end, {
@@ -270,8 +302,16 @@ export function createITOMTSApp(cfg: ServerConfig = {}): ITOMTSApp {
           `itom_audit_chain_valid ${chain.valid ? 1 : 0}`,
         ];
         for (const [k, count] of httpRequests.entries()) {
-          const [m, p, st] = k.split(':');
+          const [m, p, st] = k.split('|');
           lines.push(`itom_orchestrator_http_requests_total{method="${m}",path="${p}",status="${st}"} ${count}`);
+        }
+        if (httpRequests.size > 0) {
+          lines.splice(
+            lines.length - httpRequests.size,
+            0,
+            '# HELP itom_orchestrator_http_requests_total Total orchestrator HTTP requests.',
+            '# TYPE itom_orchestrator_http_requests_total counter',
+          );
         }
         res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8' });
         res.end(lines.join('\n') + '\n');
@@ -516,6 +556,73 @@ export function createITOMTSApp(cfg: ServerConfig = {}): ITOMTSApp {
           finishLog(200);
           return sendJson(res, 200, view);
         }
+        if (req.method === 'PUT' && rest && !rest.includes('/')) {
+          const serviceId = decodeURIComponent(rest);
+          const body = await readJsonBody<{ nodes?: CiSummary[]; edges?: CiEdge[] }>(req);
+          const graph: TopologyGraph = {
+            serviceId,
+            nodes: Array.isArray(body.nodes) ? body.nodes : [],
+            edges: Array.isArray(body.edges) ? body.edges : [],
+          };
+          const view = serviceMap.putGraph(serviceId, graph);
+          syncTopologyToPipeline(tenantId);
+          publishSSE(tenantId, 'service-map.updated', view);
+          finishLog(200);
+          return sendJson(res, 200, view);
+        }
+        if (req.method === 'POST' && rest.endsWith('/nodes')) {
+          const serviceId = decodeURIComponent(rest.slice(0, -'/nodes'.length));
+          const body = await readJsonBody<Partial<CiSummary>>(req);
+          if (!body.id) return sendJson(res, 400, { error: 'node id is required' });
+          const node: CiSummary = {
+            id: body.id,
+            name: body.name ?? body.id,
+            ciClass: body.ciClass ?? 'service',
+            environment: body.environment ?? 'prod',
+            health: body.health ?? 'healthy',
+            openAlerts: body.openAlerts ?? 0,
+            rootCause: body.rootCause,
+          };
+          const view = serviceMap.upsertNode(serviceId, node);
+          syncTopologyToPipeline(tenantId);
+          publishSSE(tenantId, 'service-map.updated', view);
+          finishLog(200);
+          return sendJson(res, 200, view);
+        }
+        if (req.method === 'DELETE' && rest.includes('/nodes/')) {
+          const [svcPart, ciPart] = rest.split('/nodes/');
+          const view = serviceMap.removeNode(decodeURIComponent(svcPart), decodeURIComponent(ciPart));
+          if (!view) return sendJson(res, 404, { error: 'node or service not found' });
+          syncTopologyToPipeline(tenantId);
+          publishSSE(tenantId, 'service-map.updated', view);
+          finishLog(200);
+          return sendJson(res, 200, view);
+        }
+        if (req.method === 'POST' && rest.endsWith('/edges')) {
+          const serviceId = decodeURIComponent(rest.slice(0, -'/edges'.length));
+          const body = await readJsonBody<Partial<CiEdge>>(req);
+          if (!body.source || !body.target) return sendJson(res, 400, { error: 'source and target are required' });
+          const edge: CiEdge = {
+            id: body.id ?? `e-${crypto.randomBytes(4).toString('hex')}`,
+            source: body.source,
+            target: body.target,
+            relType: body.relType ?? 'depends_on',
+          };
+          const view = serviceMap.addEdge(serviceId, edge);
+          syncTopologyToPipeline(tenantId);
+          publishSSE(tenantId, 'service-map.updated', view);
+          finishLog(200);
+          return sendJson(res, 200, view);
+        }
+        if (req.method === 'DELETE' && rest.includes('/edges/')) {
+          const [svcPart, edgePart] = rest.split('/edges/');
+          const view = serviceMap.removeEdge(decodeURIComponent(svcPart), decodeURIComponent(edgePart));
+          if (!view) return sendJson(res, 404, { error: 'edge or service not found' });
+          syncTopologyToPipeline(tenantId);
+          publishSSE(tenantId, 'service-map.updated', view);
+          finishLog(200);
+          return sendJson(res, 200, view);
+        }
       }
 
       // Glue Mappings & Correlation Handler
@@ -553,18 +660,81 @@ export function createITOMTSApp(cfg: ServerConfig = {}): ITOMTSApp {
         }
         group.tenant_id = tenantId;
         if (group.root_cause) {
+          // Aggregate alert counts & worst severity per alerting CI in the group
+          const byCi = new Map<string, { count: number; health: Health }>();
+          const sevToHealth = (sev: string): Health => {
+            if (sev === 'critical') return 'critical';
+            if (sev === 'major') return 'major';
+            if (sev === 'minor' || sev === 'warning') return 'warning';
+            return 'healthy';
+          };
+          const rank: Record<Health, number> = { critical: 4, major: 3, warning: 2, maintenance: 1, healthy: 0, unknown: 0 };
+          for (const a of Object.values(group.alerts ?? {})) {
+            if (!a || !a.ci_id || a.state === 'resolved') continue;
+            const h = sevToHealth(String(a.severity ?? ''));
+            const prev = byCi.get(a.ci_id);
+            if (!prev) byCi.set(a.ci_id, { count: 1, health: h });
+            else {
+              prev.count += 1;
+              if (rank[h] > rank[prev.health]) prev.health = h;
+            }
+          }
+
+          let matchedAnyService = false;
           for (const svcId of serviceMap.listServices()) {
+            if (!serviceMap.hasNode(svcId, group.root_cause.ci_id)) continue;
+            matchedAnyService = true;
             serviceMap.clearRootCauses(svcId);
             serviceMap.setRootCause(svcId, group.root_cause.ci_id, group.group_id, group.root_cause.score);
-            const updatedView = serviceMap.applyHealthUpdate(svcId, {
-              ciId: group.root_cause.ci_id,
-              health: group.root_cause.score >= 0.7 ? 'critical' : 'major',
-              openAlerts: Object.keys(group.alerts ?? {}).length || 1,
+            for (const [ciId, stats] of byCi.entries()) {
+              if (!serviceMap.hasNode(svcId, ciId)) continue;
+              serviceMap.applyHealthUpdate(svcId, {
+                ciId,
+                health: stats.health,
+                openAlerts: stats.count,
+                rootCause: ciId === group.root_cause.ci_id ? { groupId: group.group_id, score: group.root_cause.score } : null,
+              });
+            }
+            if (!byCi.has(group.root_cause.ci_id)) {
+              serviceMap.applyHealthUpdate(svcId, {
+                ciId: group.root_cause.ci_id,
+                health: group.root_cause.score >= 0.7 ? 'critical' : 'major',
+                openAlerts: Object.keys(group.alerts ?? {}).length || 1,
+                rootCause: { groupId: group.group_id, score: group.root_cause.score },
+              });
+            }
+            const updatedView = serviceMap.getView(svcId);
+            if (updatedView) publishSSE(tenantId, 'service-map.updated', updatedView);
+          }
+
+          // Auto-discover unknown CIs into a 'discovered' dynamic service map
+          if (!matchedAnyService) {
+            const rcStats = byCi.get(group.root_cause.ci_id);
+            serviceMap.upsertNode('discovered', {
+              id: group.root_cause.ci_id,
+              name: group.root_cause.ci_id,
+              ciClass: 'service',
+              environment: 'prod',
+              health: rcStats?.health ?? 'critical',
+              openAlerts: rcStats?.count ?? 1,
               rootCause: { groupId: group.group_id, score: group.root_cause.score },
             });
-            if (updatedView) {
-              publishSSE(tenantId, 'service-map.updated', updatedView);
+            for (const [ciId, stats] of byCi.entries()) {
+              if (ciId === group.root_cause.ci_id) continue;
+              serviceMap.addEdge('discovered', {
+                id: `auto-${ciId}-${group.root_cause.ci_id}`,
+                source: ciId,
+                target: group.root_cause.ci_id,
+                relType: 'depends_on',
+              });
+              serviceMap.applyHealthUpdate('discovered', {
+                ciId,
+                health: stats.health,
+                openAlerts: stats.count,
+              });
             }
+            const discView = serviceMap.getView('discovered');
+            if (discView) publishSSE(tenantId, 'service-map.updated', discView);
           }
         }
         const runIds = await glue.processGroup(group);
@@ -694,6 +864,10 @@ if (require.main === module) {
   app.orchestrator
     .init()
     .then(() => {
+      const pgGraphs = app.orchestrator.getRestoredServiceGraphs();
+      if (pgGraphs.length > 0) {
+        app.serviceMap.importGraphs(pgGraphs);
+      }
       const srv = http.createServer(app.handler);
       srv.headersTimeout = 5000;
       srv.requestTimeout = 15000;

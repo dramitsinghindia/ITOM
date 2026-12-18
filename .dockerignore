@@ -1,0 +1,8 @@
+.git
+node_modules
+ts/node_modules
+ts/frontend/node_modules
+ts/frontend/build
+ts/dist
+bin
+*.log

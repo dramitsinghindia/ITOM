@@ -38,10 +38,21 @@ services:
       timeout: 3s
       retries: 3
 
+  itom-frontend:
+    build:
+      context: .
+      dockerfile: ts/frontend/Dockerfile
+    ports:
+      - "${FRONTEND_HOST_PORT:-3005}:80"
+    depends_on:
+      - itom-pipeline
+      - itom-orchestrator
+    restart: unless-stopped
+
   redis:
     image: redis:7-alpine
     ports:
-      - "6379:6379"
+      - "${REDIS_HOST_PORT:-16379}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s

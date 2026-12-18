@@ -31,6 +31,7 @@ export interface FakeRuntimeOptions {
   asyncApprovals?: boolean;
   useWallClock?: boolean;
   dataDir?: string;
+  auditSinkUrl?: string;
   executorConfig?: ExecutorConfig;
 }
 
@@ -120,7 +121,7 @@ export class InMemoryRuntime implements Runtime {
     this.changeFreeze = opts.changeFreeze ?? false;
     this.recentCountOverride = opts.recent;
     this.failKeys = opts.fail ?? [];
-    this.store = new DurableStore(opts.dataDir);
+    this.store = new DurableStore(opts.dataDir, opts.auditSinkUrl);
     this.executors = new ActionExecutorRegistry(opts.executorConfig);
   }
 

@@ -1,0 +1,37 @@
+groups:
+- name: itom.rules
+  rules:
+  - alert: ITOMAuditChainBroken
+    expr: itom_audit_chain_valid == 0
+    for: 0m
+    labels:
+      severity: critical
+    annotations:
+      summary: "ITOM audit log hash chain integrity failure"
+      description: "Audit chain verification failed on {{ $labels.instance }}."
+
+  - alert: ITOMWebhookDeliveryFailures
+    expr: increase(itom_webhook_deliveries_total{status="failure"}[5m]) > 0
+    for: 1m
+    labels:
+      severity: major
+    annotations:
+      summary: "ITOM correlation webhook deliveries failing"
+      description: "Pipeline failed to deliver correlated incident groups to orchestrator."
+
+  - alert: ITOMUnboundAlertBacklog
+    expr: increase(itom_unbound_alerts_total[15m]) > 25
+    for: 5m
+    labels:
+      severity: warning
+    annotations:
+      summary: "High rate of unbound alerts without CMDB CI mapping"
+      description: "Review /v1/unbound-alerts and CMDB sync health."
+
+  - alert: ITOMPendingApprovalsStalled
+    expr: itom_runs_pending_approval > 10
+    for: 10m
+    labels:
+      severity: warning
+    annotations:
+      summary: "Over 10 runbooks waiting for SRE approval"

@@ -33,7 +33,9 @@ function RunbookDashboard({ tenantId = 'default', refreshTick = 0 }: RunbookDash
   }, [tenantId]);
 
   useEffect(() => {
-    refresh();
+    if (refreshTick >= 0) {
+      refresh();
+    }
   }, [refresh, refreshTick]);
 
   const openRunner = (rb: RunbookInfo) => {

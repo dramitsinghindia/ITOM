@@ -1,0 +1,46 @@
+{
+  "title": "ITOM Enterprise Operations",
+  "schemaVersion": 39,
+  "version": 1,
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Ingested Raw Events",
+      "targets": [{ "expr": "itom_events_ingested_total" }],
+      "gridPos": { "x": 0, "y": 0, "w": 6, "h": 4 }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Active Correlated Groups",
+      "targets": [{ "expr": "itom_groups_active" }],
+      "gridPos": { "x": 6, "y": 0, "w": 6, "h": 4 }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Runs Pending Approval",
+      "targets": [{ "expr": "itom_runs_pending_approval" }],
+      "gridPos": { "x": 12, "y": 0, "w": 6, "h": 4 }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Audit Chain Integrity",
+      "targets": [{ "expr": "itom_audit_chain_valid" }],
+      "gridPos": { "x": 18, "y": 0, "w": 6, "h": 4 }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Pipeline Ingestion vs Deduplication Rate",
+      "targets": [
+        { "expr": "rate(itom_events_ingested_total[1m])", "legendFormat": "raw events/s" },
+        { "expr": "rate(itom_alerts_deduped_total[1m])", "legendFormat": "deduped alerts/s" },
+        { "expr": "rate(itom_alerts_suppressed_total[1m])", "legendFormat": "suppressed/s" }
+      ],
+      "gridPos": { "x": 0, "y": 4, "w": 24, "h": 8 }
+    }
+  ]
+}

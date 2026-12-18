@@ -14,6 +14,7 @@ function AlertList({ tenantId = 'default', refreshTick = 0 }: AlertListProps) {
   const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
 
   useEffect(() => {
+    if (refreshTick < 0) return;
     setLoading(true);
     api.getGroups(tenantId).then((data) => {
       setGroups(data);

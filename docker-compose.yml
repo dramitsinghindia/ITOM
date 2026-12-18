@@ -10,14 +10,22 @@ services:
       - TENANT_ID=default
       - REDIS_ADDR=redis:6379
       - KAFKA_BROKERS=kafka:9092
-      - DATA_SNAPSHOT_PATH=/data/pipeline-state.json
+      - POSTGRES_DSN=postgres://itom:itom@postgres:5432/itom
+      - RATE_LIMIT_RPS=100
+      - RATE_LIMIT_BURST=200
+      - DATA_SNAPSHOT_PATH=/app/data/pipeline-state.json
       - ORCHESTRATOR_WEBHOOK_URL=http://itom-orchestrator:8081/v1/glue/process-group
     volumes:
-      - pipeline-data:/data
+      - itom-pipeline-data:/app/data
     depends_on:
-      - redis
-      - kafka
-      - itom-orchestrator
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      itom-orchestrator:
+        condition: service_started
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:8080/v1/ready"]
@@ -34,9 +42,13 @@ services:
     environment:
       - PORT=8081
       - TENANT_ID=default
-      - DATA_DIR=/data
+      - POSTGRES_DSN=postgres://itom:itom@postgres:5432/itom
+      - DATA_DIR=/app/data
     volumes:
-      - orchestrator-data:/data
+      - itom-orchestrator-data:/app/data
+    depends_on:
+      postgres:
+        condition: service_healthy
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:8081/v1/ready"]
@@ -54,6 +66,24 @@ services:
       - itom-pipeline
       - itom-orchestrator
     restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    ports:
+      - "${POSTGRES_HOST_PORT:-15432}:5432"
+    environment:
+      - POSTGRES_USER=itom
+      - POSTGRES_PASSWORD=itom
+      - POSTGRES_DB=itom
+      - POSTGRES_HOST_AUTH_METHOD=md5
+      - POSTGRES_INITDB_ARGS=--auth-host=md5
+    volumes:
+      - itom-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U itom -d itom"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
   redis:
     image: redis:7-alpine
@@ -91,5 +121,6 @@ services:
 volumes:
   redis-data:
   kafka-data:
-  pipeline-data:
-  orchestrator-data:
+  itom-pipeline-data:
+  itom-orchestrator-data:
+  itom-postgres-data:

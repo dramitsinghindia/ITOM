@@ -40,6 +40,7 @@ type Server struct {
 	MaintStore    *DynamicMaintenance
 	Metrics       *MetricsRegistry
 	Stream        *SSEBroadcaster
+	Tracer        *OTLPExporter
 	ReadyCheck    func(ctx context.Context) error
 	OnCorrelated  func(ctx context.Context, g *Group)
 	CORSOrigin    string
@@ -139,10 +140,12 @@ func NewServer() *Server {
 	}
 	s.Correlator = NewCorrelator(DefaultCorrelatorConfig(), MemTopo{}, nil, dispatcher)
 	s.Gateway = &Gateway{
-		Tenants:  EnterpriseTenantResolver{DefaultTenant: "default"},
-		CIs:      ciStore,
-		Producer: dispatcher,
-		Now:      time.Now,
+		Tenants:     EnterpriseTenantResolver{DefaultTenant: "default"},
+		CIs:         ciStore,
+		Producer:    dispatcher,
+		RateLimiter: NewTenantRateLimiter(0, 0),
+		RedactPII:   true,
+		Now:         time.Now,
 	}
 	return s
 }
@@ -276,6 +279,13 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 		dur := time.Since(start)
 		normPath := normalizeMetricPath(r.URL.Path)
 		s.Metrics.ObserveHTTP(r.Method, normPath, rec.status, dur)
+		if s.Tracer != nil && r.URL.Path != "/v1/health" && r.URL.Path != "/v1/ready" && r.URL.Path != "/metrics" {
+			s.Tracer.EmitSpan(traceID, r.Method+" "+normPath, start, start.Add(dur), map[string]string{
+				"http.method":      r.Method,
+				"http.target":      r.URL.Path,
+				"http.status_code": fmt.Sprintf("%d", rec.status),
+			})
+		}
 		if r.URL.Path != "/v1/health" && r.URL.Path != "/v1/ready" {
 			jsonLogger.Info("http_request",
 				"method", r.Method,
@@ -299,6 +309,11 @@ func (s *Server) handleIngestAdapter(parser func([]byte) ([]Event, error)) http.
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
+		if s.Gateway.RateLimiter != nil && !s.Gateway.RateLimiter.Allow(tenantID) {
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
+			return
+		}
 		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 		if err != nil {
 			http.Error(w, "invalid payload", http.StatusBadRequest)
@@ -312,6 +327,9 @@ func (s *Server) handleIngestAdapter(parser func([]byte) ([]Event, error)) http.
 		now := s.Gateway.Now()
 		for i := range batch {
 			e := &batch[i]
+			if s.Gateway.RedactPII {
+				RedactEvent(e)
+			}
 			e.TenantID = tenantID
 			e.EventID = newID()
 			e.ReceivedAt = now

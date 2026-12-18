@@ -26,14 +26,14 @@ function App() {
     const sources: EventSource[] = [];
     const onLiveEvent = () => setRefreshTick((t) => t + 1);
     try {
-      const pipeStream = new EventSource(`${api.pipelineUrl}/v1/stream`);
+      const pipeStream = new EventSource(`${api.pipelineUrl}/v1/stream?tenant_id=${encodeURIComponent(tenantId)}`);
       pipeStream.addEventListener('group.updated', onLiveEvent);
       sources.push(pipeStream);
     } catch {
       // Ignore SSE errors when offline
     }
     try {
-      const orchStream = new EventSource(`${api.orchestratorUrl}/v1/stream`);
+      const orchStream = new EventSource(`${api.orchestratorUrl}/v1/stream?tenant_id=${encodeURIComponent(tenantId)}`);
       orchStream.addEventListener('run.updated', onLiveEvent);
       orchStream.addEventListener('service-map.updated', onLiveEvent);
       sources.push(orchStream);

@@ -271,6 +271,37 @@ func (m MemTopo) Dependencies(_ context.Context, _ string, ci string, maxHops in
 	return out, nil
 }
 
+// DynamicTopo is a thread-safe Topology store supporting periodic CMDB sync.
+type DynamicTopo struct {
+	mu    sync.RWMutex
+	edges map[string][]string
+}
+
+func NewDynamicTopo(initial map[string][]string) *DynamicTopo {
+	cp := make(map[string][]string, len(initial))
+	for k, v := range initial {
+		cp[k] = append([]string(nil), v...)
+	}
+	return &DynamicTopo{edges: cp}
+}
+
+func (d *DynamicTopo) ReplaceAll(next map[string][]string) {
+	cp := make(map[string][]string, len(next))
+	for k, v := range next {
+		cp[k] = append([]string(nil), v...)
+	}
+	d.mu.Lock()
+	d.edges = cp
+	d.mu.Unlock()
+}
+
+func (d *DynamicTopo) Dependencies(ctx context.Context, tenantID, ci string, maxHops int) (map[string]int, error) {
+	d.mu.RLock()
+	snapshot := MemTopo(d.edges)
+	d.mu.RUnlock()
+	return snapshot.Dependencies(ctx, tenantID, ci, maxHops)
+}
+
 // ---------- ChangeLookup ----------
 
 // RecentChanges records the most recent change time per CI.

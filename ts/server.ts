@@ -11,7 +11,8 @@ import { signRunbook, signRunbookEd25519 } from './orchestrator/runtime';
 import { ServiceMapAPI } from './service-map/service-map-api';
 import { HealthUpdate } from './service-map/topology-utils';
 import { PipelineOrchestratorGlue, CorrelatedGroup, RunbookMapping, CiMetadata } from './glue/pipeline-orchestrator-glue';
-import { authenticateRequest } from './auth';
+import { authenticateRequest, JWKSStore } from './auth';
+import { OTLPExporter } from './otlp';
 
 const MAX_BODY_BYTES = 1 << 20; // 1 MiB
 
@@ -21,11 +22,15 @@ export interface ServerConfig {
   ed25519PublicKey?: string;
   ed25519PrivateKey?: string;
   jwtSecret?: string;
+  jwksUrl?: string;
+  jwksJson?: string;
   apiKeys?: Record<string, string>; // key -> tenantId
   requireAuth?: boolean;
   defaultTenant?: string;
   corsOrigin?: string;
   dataDir?: string;
+  postgresDsn?: string;
+  auditSinkUrl?: string;
   collectorUrl?: string;
   notificationWebhookUrl?: string;
   allowPrivateWebhooks?: boolean;
@@ -44,12 +49,19 @@ export function createITOMTSApp(cfg: ServerConfig = {}): ITOMTSApp {
   const ed25519PublicKey = cfg.ed25519PublicKey ?? process.env.RUNBOOK_ED25519_PUBLIC_KEY;
   const ed25519PrivateKey = cfg.ed25519PrivateKey ?? process.env.RUNBOOK_ED25519_PRIVATE_KEY;
   const jwtSecret = cfg.jwtSecret ?? process.env.JWT_SECRET;
+  const jwksUrl = cfg.jwksUrl ?? process.env.OIDC_JWKS_URL;
+  const jwksJson = cfg.jwksJson ?? process.env.OIDC_JWKS_JSON;
+  const jwks = jwksUrl || jwksJson ? new JWKSStore({ url: jwksUrl, staticJson: jwksJson }) : undefined;
   const defaultTenant = cfg.defaultTenant ?? process.env.TENANT_ID ?? 'default';
   const corsOrigin = cfg.corsOrigin ?? process.env.CORS_ORIGIN ?? '*';
   const apiKeys = cfg.apiKeys ?? parseAPIKeys(process.env.API_KEYS ?? '');
   const requireAuth = cfg.requireAuth ?? process.env.REQUIRE_AUTH === 'true';
   const internalWebhookKey = process.env.INTERNAL_WEBHOOK_KEY ?? '';
   const dataDir = cfg.dataDir ?? process.env.DATA_DIR;
+  const postgresDsn = cfg.postgresDsn ?? process.env.POSTGRES_DSN;
+
+  const otlpEndpoint = process.env.OTEL_EXPORTER_OTLP_ENDPOINT ?? '';
+  const tracer = otlpEndpoint ? new OTLPExporter(otlpEndpoint, 'itom-orchestrator') : undefined;
 
   const orchestrator = new OrchestratorAPI({
     asyncApprovals: true,
@@ -57,10 +69,16 @@ export function createITOMTSApp(cfg: ServerConfig = {}): ITOMTSApp {
     signingSecret,
     ed25519PublicKey,
     dataDir,
+    postgresDsn,
+    auditSinkUrl: cfg.auditSinkUrl ?? process.env.AUDIT_SINK_URL,
     executorConfig: {
       collectorUrl: cfg.collectorUrl ?? process.env.COLLECTOR_URL,
       collectorApiKey: process.env.COLLECTOR_API_KEY,
       notificationWebhookUrl: cfg.notificationWebhookUrl ?? process.env.NOTIFICATION_WEBHOOK_URL,
+      serviceNowUrl: process.env.SERVICENOW_URL,
+      serviceNowAuth: process.env.SERVICENOW_AUTH,
+      slackWebhookUrl: process.env.SLACK_WEBHOOK_URL,
+      pagerDutyRoutingKey: process.env.PAGERDUTY_ROUTING_KEY,
       allowPrivateWebhooks: cfg.allowPrivateWebhooks ?? process.env.ALLOW_PRIVATE_WEBHOOKS === 'true',
     },
   });
@@ -199,8 +217,17 @@ export function createITOMTSApp(cfg: ServerConfig = {}): ITOMTSApp {
     const path = parsed.pathname;
 
     const finishLog = (status: number) => {
-      const key = `${req.method ?? 'GET'}:${normalizePath(path)}:${status}`;
+      const end = Date.now();
+      const norm = normalizePath(path);
+      const key = `${req.method ?? 'GET'}:${norm}:${status}`;
       httpRequests.set(key, (httpRequests.get(key) ?? 0) + 1);
+      if (tracer && path !== '/v1/health' && path !== '/v1/ready' && path !== '/metrics') {
+        tracer.emitSpan(traceId, `${req.method ?? 'GET'} ${norm}`, start, end, {
+          'http.method': req.method ?? 'GET',
+          'http.target': path,
+          'http.status_code': String(status),
+        });
+      }
       if (path !== '/v1/health' && path !== '/v1/ready' && path !== '/metrics') {
         console.log(JSON.stringify({
           level: 'info',
@@ -208,7 +235,7 @@ export function createITOMTSApp(cfg: ServerConfig = {}): ITOMTSApp {
           method: req.method,
           path,
           status,
-          duration_ms: Date.now() - start,
+          duration_ms: end - start,
           trace_id: traceId,
         }));
       }
@@ -251,8 +278,9 @@ export function createITOMTSApp(cfg: ServerConfig = {}): ITOMTSApp {
         return;
       }
 
-      const authCtx = authenticateRequest(req, {
+      const authCtx = await authenticateRequest(req, {
         jwtSecret,
+        jwks,
         apiKeys,
         requireAuth,
         internalWebhookKey,
@@ -663,18 +691,26 @@ function parseAPIKeys(raw: string): Record<string, string> {
 if (require.main === module) {
   const port = Number(process.env.PORT ?? 8081);
   const app = createITOMTSApp({ port });
-  const srv = http.createServer(app.handler);
-  srv.headersTimeout = 5000;
-  srv.requestTimeout = 15000;
+  app.orchestrator
+    .init()
+    .then(() => {
+      const srv = http.createServer(app.handler);
+      srv.headersTimeout = 5000;
+      srv.requestTimeout = 15000;
 
-  srv.listen(port, () => {
-    console.log(JSON.stringify({ level: 'info', msg: 'ITOM TypeScript API listening', port }));
-  });
+      srv.listen(port, () => {
+        console.log(JSON.stringify({ level: 'info', msg: 'ITOM TypeScript API listening', port }));
+      });
 
-  const stop = () => {
-    app.shutdown();
-    srv.close(() => process.exit(0));
-  };
-  process.on('SIGINT', stop);
-  process.on('SIGTERM', stop);
+      const stop = () => {
+        app.shutdown();
+        srv.close(() => process.exit(0));
+      };
+      process.on('SIGINT', stop);
+      process.on('SIGTERM', stop);
+    })
+    .catch((err) => {
+      console.error('Orchestrator initialization failed:', err);
+      process.exit(1);
+    });
 }

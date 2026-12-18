@@ -125,7 +125,12 @@ export function renderArgs(args: Record<string, string>, params: Record<string, 
   return out;
 }
 
-export async function runRunbook(rt: Runtime, req: RunRequest): Promise<RunResult> {
+export interface RunOptions {
+  /** Resume a persisted pending_approval run from its stored approval deadline. */
+  resumeApprovalDeadline?: number;
+}
+
+export async function runRunbook(rt: Runtime, req: RunRequest, opts: RunOptions = {}): Promise<RunResult> {
   const { runbook: rb, tenantId, runId } = req;
   const actor = req.triggeredBy === 'auto' ? 'auto' : req.triggeredBy.id;
   const result: RunResult = { runId, state: 'rejected', completedSteps: [], rolledBackSteps: [] };
@@ -138,9 +143,13 @@ export async function runRunbook(rt: Runtime, req: RunRequest): Promise<RunResul
     return result;
   };
 
-  await audit('run.requested', {
-    runbook: rb.name, version: rb.version, risk: rb.risk, ci: req.targetCi.id, params: req.params, groupId: req.groupId,
-  });
+  if (opts.resumeApprovalDeadline === undefined) {
+    await audit('run.requested', {
+      runbook: rb.name, version: rb.version, risk: rb.risk, ci: req.targetCi.id, params: req.params, groupId: req.groupId,
+    });
+  } else {
+    await audit('run.resumed', { deadline: opts.resumeApprovalDeadline });
+  }
 
   // ---- 1. Preflight: every check fails closed ----
   if (!runId || !tenantId || !req.targetCi?.id || !req.targetCi?.environment) {
@@ -193,9 +202,11 @@ export async function runRunbook(rt: Runtime, req: RunRequest): Promise<RunResul
     rb.approval.requiredForEnvironments.includes(req.targetCi.environment);
 
   if (needsApproval) {
-    const deadline = rt.now() + rb.approval.timeoutMs;
-    await audit('approval.requested', { approverRoles: rb.approval.approverRoles, deadline });
-    await rt.requestApproval(req, rb.approval.approverRoles, deadline);
+    const deadline = opts.resumeApprovalDeadline ?? rt.now() + rb.approval.timeoutMs;
+    if (opts.resumeApprovalDeadline === undefined) {
+      await audit('approval.requested', { approverRoles: rb.approval.approverRoles, deadline });
+      await rt.requestApproval(req, rb.approval.approverRoles, deadline);
+    }
 
     let approvedBy: string | undefined;
     while (approvedBy === undefined) {

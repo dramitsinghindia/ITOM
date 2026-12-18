@@ -3,12 +3,15 @@
 
 import { URL } from 'url';
 import { ActionCall, StepResult } from './orchestrator';
+import { K8sCollector } from './k8s-collector';
+import { ITSMNotifier, ITSMConfig } from './itsm';
 
-export interface ExecutorConfig {
+export interface ExecutorConfig extends ITSMConfig {
   collectorUrl?: string;
   collectorApiKey?: string;
   allowPrivateWebhooks?: boolean;
-  notificationWebhookUrl?: string;
+  kubeApiUrl?: string;
+  kubeToken?: string;
 }
 
 export function isPrivateHost(hostname: string): boolean {
@@ -27,9 +30,13 @@ export function isPrivateHost(hostname: string): boolean {
 
 export class ActionExecutorRegistry {
   private readonly cfg: ExecutorConfig;
+  private readonly k8s: K8sCollector;
+  private readonly itsm: ITSMNotifier;
 
   constructor(cfg: ExecutorConfig = {}) {
     this.cfg = cfg;
+    this.k8s = new K8sCollector({ apiUrl: cfg.kubeApiUrl, token: cfg.kubeToken });
+    this.itsm = new ITSMNotifier(cfg);
   }
 
   async execute(
@@ -41,6 +48,10 @@ export class ActionExecutorRegistry {
   ): Promise<StepResult> {
     if (call.action === 'http.webhook') {
       return this.runWebhook(tenantId, runId, stepKey, call.args, timeoutMs);
+    }
+
+    if (call.action.startsWith('k8s.') && this.k8s.isConfigured()) {
+      return this.k8s.execute(runId, stepKey, call, timeoutMs);
     }
 
     if (this.cfg.collectorUrl) {
@@ -137,15 +148,6 @@ export class ActionExecutorRegistry {
   }
 
   async notify(event: string, payload: Record<string, unknown>): Promise<void> {
-    if (!this.cfg.notificationWebhookUrl) return;
-    try {
-      await fetch(this.cfg.notificationWebhookUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ event, timestamp: new Date().toISOString(), ...payload }),
-      });
-    } catch {
-      // Best-effort notification should not break orchestration
-    }
+    await this.itsm.dispatch(event, payload);
   }
 }

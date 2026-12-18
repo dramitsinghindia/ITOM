@@ -123,10 +123,12 @@ const (
 )
 
 type Gateway struct {
-	Tenants  TenantResolver
-	CIs      CIResolver
-	Producer Producer
-	Now      func() time.Time
+	Tenants     TenantResolver
+	CIs         CIResolver
+	Producer    Producer
+	RateLimiter *TenantRateLimiter
+	RedactPII   bool
+	Now         func() time.Time
 }
 
 // ServeHTTP accepts a JSON array of events already mapped to CEM field names
@@ -140,6 +142,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	tenantID, err := g.Tenants.Resolve(r)
 	if err != nil {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if g.RateLimiter != nil && !g.RateLimiter.Allow(tenantID) {
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
 		return
 	}
 	var batch []Event
@@ -166,6 +173,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !ValidSeverity(e.Severity) {
 			http.Error(w, fmt.Sprintf("event %d: invalid severity %q", i, e.Severity), http.StatusUnprocessableEntity)
 			return
+		}
+		if g.RedactPII {
+			RedactEvent(e)
 		}
 		e.TenantID = tenantID // overwrite whatever the client sent
 		e.EventID = newID()

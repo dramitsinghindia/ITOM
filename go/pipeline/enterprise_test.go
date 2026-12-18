@@ -3,10 +3,14 @@ package pipeline
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/hmac"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -185,5 +189,77 @@ func TestMaintenanceAPIAndFilePersistenceAndRCAFeedback(t *testing.T) {
 	reloaded, _ := fp2.ListGroups(context.Background(), "t1")
 	if len(reloaded) != 1 || reloaded[0].GroupID != groups[0].GroupID {
 		t.Fatalf("expected reloaded group from disk snapshot, got %+v", reloaded)
+	}
+}
+
+func TestRS256JWKSAndRateLimiterAndRedaction(t *testing.T) {
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eBytes := big.NewInt(int64(priv.PublicKey.E)).Bytes()
+	jwksJSON, _ := json.Marshal(map[string]interface{}{
+		"keys": []JWK{{
+			Kty: "RSA",
+			Kid: "k1",
+			Alg: "RS256",
+			N:   base64.RawURLEncoding.EncodeToString(priv.PublicKey.N.Bytes()),
+			E:   base64.RawURLEncoding.EncodeToString(eBytes),
+		}},
+	})
+	jwks, err := NewJWKSProvider("", jwksJSON, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hdr, _ := json.Marshal(map[string]string{"alg": "RS256", "kid": "k1", "typ": "JWT"})
+	pay, _ := json.Marshal(JWTClaims{Sub: "oidc-user", TenantID: "t-oidc", Exp: time.Now().Add(time.Hour).Unix()})
+	input := base64.RawURLEncoding.EncodeToString(hdr) + "." + base64.RawURLEncoding.EncodeToString(pay)
+	sum := sha256.Sum256([]byte(input))
+	sig, err := rsa.SignPKCS1v15(rand.Reader, priv, crypto.SHA256, sum[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsTok := input + "." + base64.RawURLEncoding.EncodeToString(sig)
+
+	s := NewServer()
+	s.Gateway.Tenants = EnterpriseTenantResolver{JWKS: jwks, RequireAuth: true}
+	s.Gateway.RateLimiter = NewTenantRateLimiter(0.001, 1) // burst 1 -> 2nd request 429
+	handler := s.Routes()
+
+	evBody, _ := json.Marshal([]Event{{
+		SourceSys: "prometheus",
+		Node:      "db01",
+		CheckName: "LeakCheck",
+		Severity:  SevMajor,
+		Summary:   "token=supersecret123 user@example.com failed with Bearer abcdefghij12345",
+		Labels:    map[string]string{"api_key": "raw-key", "env": "prod"},
+	}})
+
+	req1 := httptest.NewRequest(http.MethodPost, "/v1/events", bytes.NewReader(evBody))
+	req1.Header.Set("Authorization", "Bearer "+rsTok)
+	rec1 := httptest.NewRecorder()
+	handler.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 with RS256 JWKS JWT, got %d: %s", rec1.Code, rec1.Body.String())
+	}
+
+	// Verify PII & secret redaction happened before publishing to TopicNormalized
+	var norm Event
+	_ = json.Unmarshal(s.Producer.Messages(TopicNormalized)[0], &norm)
+	if strings.Contains(norm.Summary, "supersecret123") || strings.Contains(norm.Summary, "user@example.com") || strings.Contains(norm.Summary, "abcdefghij12345") {
+		t.Fatalf("expected secrets/PII redacted in summary, got %q", norm.Summary)
+	}
+	if norm.Labels["api_key"] != "[REDACTED]" {
+		t.Fatalf("expected api_key label redacted, got %q", norm.Labels["api_key"])
+	}
+
+	// Second request exceeds burst=1 -> 429 Too Many Requests
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/events", bytes.NewReader(evBody))
+	req2.Header.Set("Authorization", "Bearer "+rsTok)
+	rec2 := httptest.NewRecorder()
+	handler.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusTooManyRequests || rec2.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected 429 with Retry-After, got %d", rec2.Code)
 	}
 }

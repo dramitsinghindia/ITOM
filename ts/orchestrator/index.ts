@@ -32,6 +32,7 @@ export {
   type ChainedAuditEntry,
   type PersistedSnapshot,
 } from './durable-store';
+export { PostgresOrchestratorStore } from './postgres-store';
 export { ActionExecutorRegistry, isPrivateHost, type ExecutorConfig } from './executors';
 export {
   OrchestratorAPI,

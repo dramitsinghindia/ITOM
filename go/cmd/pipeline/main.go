@@ -24,12 +24,30 @@ func main() {
 	requireAuth := strings.EqualFold(os.Getenv("REQUIRE_AUTH"), "true")
 	apiKeys := parseAPIKeys(os.Getenv("API_KEYS"))
 	jwtSecret := []byte(strings.TrimSpace(os.Getenv("JWT_SECRET")))
+	var jwksProvider *pipeline.JWKSProvider
+	if jwksURL := strings.TrimSpace(os.Getenv("OIDC_JWKS_URL")); jwksURL != "" || os.Getenv("OIDC_JWKS_JSON") != "" {
+		var err error
+		jwksProvider, err = pipeline.NewJWKSProvider(jwksURL, []byte(os.Getenv("OIDC_JWKS_JSON")), 5*time.Minute)
+		if err != nil {
+			logger.Error("failed to initialize OIDC JWKS", "err", err)
+			os.Exit(1)
+		}
+	}
 
 	s.Gateway.Tenants = pipeline.EnterpriseTenantResolver{
 		JWTSecret:     jwtSecret,
+		JWKS:          jwksProvider,
 		APIKeys:       apiKeys,
 		RequireAuth:   requireAuth,
 		DefaultTenant: defaultTenant,
+	}
+
+	if rps := parseFloatEnv("RATE_LIMIT_RPS", 0); rps > 0 {
+		burst := int(parseFloatEnv("RATE_LIMIT_BURST", rps*2))
+		s.Gateway.RateLimiter = pipeline.NewTenantRateLimiter(rps, burst)
+	}
+	if otlp := strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")); otlp != "" {
+		s.Tracer = pipeline.NewOTLPExporter(otlp, "itom-pipeline")
 	}
 
 	if cors := os.Getenv("CORS_ORIGIN"); cors != "" {
@@ -50,7 +68,7 @@ func main() {
 	})
 	s.Gateway.CIs = s.CIStore
 
-	s.Correlator.Topo = pipeline.MemTopo{
+	dynTopo := pipeline.NewDynamicTopo(map[string][]string{
 		"svc-checkout": {"app-cart", "app-pay", "app-catalog"},
 		"app-cart":     {"db-orders"},
 		"app-pay":      {"db-orders"},
@@ -60,7 +78,8 @@ func main() {
 		"ci-api":       {"ci-db"},
 		"ci-db":        {"ci-host"},
 		"ci-host":      {},
-	}
+	})
+	s.Correlator.Topo = dynTopo
 	s.Correlator.Changes = pipeline.RecentChanges{
 		"ci-db":     time.Now().Add(-10 * time.Minute),
 		"db-orders": time.Now().Add(-10 * time.Minute),
@@ -68,7 +87,17 @@ func main() {
 
 	var closers []func() error
 
-	if snapPath := strings.TrimSpace(os.Getenv("DATA_SNAPSHOT_PATH")); snapPath != "" {
+	if pgDSN := strings.TrimSpace(os.Getenv("POSTGRES_DSN")); pgDSN != "" {
+		pg, err := adapters.NewPostgresGroupStore(pgDSN)
+		if err != nil {
+			logger.Error("failed to initialize Postgres store", "err", err)
+			os.Exit(1)
+		}
+		s.Persistence = pg
+		s.ReadyCheck = pg.Ping
+		closers = append(closers, pg.Close)
+		logger.Info("using PostgreSQL group persistence")
+	} else if snapPath := strings.TrimSpace(os.Getenv("DATA_SNAPSHOT_PATH")); snapPath != "" {
 		fp, err := pipeline.NewFileBackedPersistence(snapPath)
 		if err != nil {
 			logger.Error("failed to initialize file-backed persistence", "path", snapPath, "err", err)
@@ -161,6 +190,16 @@ func main() {
 	defer cancelSweeper()
 	s.StartSweeper(ctxSweeper, time.Minute, 2*time.Hour)
 
+	if syncURL := strings.TrimSpace(os.Getenv("CMDB_SYNC_URL")); syncURL != "" {
+		(&adapters.CMDBSyncer{
+			Endpoint: syncURL,
+			Interval: time.Minute,
+			CIs:      s.CIStore,
+			Topo:     dynTopo,
+		}).Start(ctxSweeper)
+		logger.Info("CMDB/topology sync enabled", "url", syncURL)
+	}
+
 	port := envOr("PORT", "8080")
 	addr := port
 	if !strings.Contains(addr, ":") {
@@ -222,4 +261,35 @@ func parseAPIKeys(raw string) map[string]string {
 		}
 	}
 	return out
+}
+
+func parseFloatEnv(key string, fallback float64) float64 {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	var v float64
+	for i := 0; i < len(raw); i++ {
+		if (raw[i] < '0' || raw[i] > '9') && raw[i] != '.' {
+			return fallback
+		}
+	}
+	// Parse simple decimal
+	frac := 0.0
+	div := 1.0
+	seenDot := false
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '.' {
+			seenDot = true
+			continue
+		}
+		d := float64(raw[i] - '0')
+		if !seenDot {
+			v = v*10 + d
+		} else {
+			div *= 10
+			frac += d / div
+		}
+	}
+	return v + frac
 }

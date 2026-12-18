@@ -10,6 +10,7 @@ import { InMemoryRuntime, signRunbookEd25519 } from './runtime';
 import { runRunbook, Runbook } from './orchestrator';
 import { OrchestratorAPI } from './orchestrator-api';
 import { isPrivateHost } from './executors';
+import { JWKSStore, verifyRS256JWT } from '../auth';
 
 function check(cond: boolean, msg: string) {
   if (!cond) throw new Error('FAIL: ' + msg);
@@ -88,6 +89,55 @@ async function main() {
 
     // SSRF guard check
     check(isPrivateHost('127.0.0.1') && isPrivateHost('169.254.169.254') && !isPrivateHost('hooks.example.com'), 'SSRF private host detection');
+
+    // Crash-safe resumption of pending_approval workflow across OrchestratorAPI restarts
+    const resumeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'itom-resume-'));
+    try {
+      const prodRb: Runbook = {
+        ...baseRb,
+        id: 'rb-prod-resume',
+        risk: 'high',
+        signature: signRunbookEd25519({ ...baseRb, id: 'rb-prod-resume', risk: 'high' }, privateKey),
+      };
+      const apiA = new OrchestratorAPI({ asyncApprovals: true, useWallClock: true, ed25519PublicKey: publicKey, dataDir: resumeDir });
+      apiA.upsertRunbook(prodRb);
+      const started = await apiA.startRun({
+        runId: 'resume-run-1',
+        tenantId: 't1',
+        runbook: prodRb,
+        targetCi: { id: 'db-orders', environment: 'prod' },
+        params: {},
+        triggeredBy: { id: 'alice', tenantId: 't1', roles: ['runbook:execute'] },
+      });
+      check(started.state === 'pending_approval', 'started run awaits approval');
+      apiA.shutdown(); // simulates pod shutdown while pending approval
+
+      const apiB = new OrchestratorAPI({ asyncApprovals: true, useWallClock: true, ed25519PublicKey: publicKey, dataDir: resumeDir });
+      const approved = await apiB.decide('resume-run-1', { approverId: 'lead', approve: true, comment: 'Resumed!' }, 't1');
+      check(approved, 'decision accepted after restart');
+      let resumedState = '';
+      for (let i = 0; i < 20; i++) {
+        resumedState = apiB.getRunStatus('resume-run-1', 't1')?.state ?? '';
+        if (resumedState === 'succeeded') break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      check(resumedState === 'succeeded', `resumed workflow completed after restart (got ${resumedState})`);
+      apiB.shutdown();
+    } finally {
+      fs.rmSync(resumeDir, { recursive: true, force: true });
+    }
+
+    // RS256 OIDC JWKS verification
+    const rsaPair = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const pubJwk = rsaPair.publicKey.export({ format: 'jwk' });
+    const jwks = new JWKSStore({ staticJson: JSON.stringify({ keys: [{ ...pubJwk, kid: 'rsa-1', alg: 'RS256' }] }) });
+    const rsHdr = Buffer.from(JSON.stringify({ alg: 'RS256', kid: 'rsa-1', typ: 'JWT' })).toString('base64url');
+    const rsPay = Buffer.from(JSON.stringify({ sub: 'sre', tenant_id: 't1', roles: ['sre_lead'], exp: Math.floor(Date.now() / 1000) + 600 })).toString('base64url');
+    const signer = crypto.createSign('RSA-SHA256');
+    signer.update(`${rsHdr}.${rsPay}`);
+    const rsSig = signer.sign(rsaPair.privateKey).toString('base64url');
+    const rsClaims = await verifyRS256JWT(`${rsHdr}.${rsPay}.${rsSig}`, jwks);
+    check(rsClaims?.tenant_id === 't1' && rsClaims?.sub === 'sre', 'RS256 JWKS JWT verified');
 
     console.log('all durable-store & Ed25519 checks passed');
   } finally {

@@ -1,5 +1,6 @@
 // ts/orchestrator/orchestrator-api.ts - HTTP API around the orchestrator core
-// with durable snapshot persistence, audit chain verification, and live events.
+// with durable WAL/Postgres persistence, automatic resumption of in-flight
+// approval workflows across restarts, audit chain verification, and live events.
 
 import {
   runRunbook,
@@ -10,7 +11,8 @@ import {
   Decision,
 } from './orchestrator';
 import { InMemoryRuntime, FakeRuntimeOptions } from './runtime';
-import { ChainedAuditEntry } from './durable-store';
+import { ChainedAuditEntry, PersistedSnapshot } from './durable-store';
+import { PostgresOrchestratorStore } from './postgres-store';
 
 interface RunbookStore {
   [id: string]: Runbook;
@@ -33,26 +35,51 @@ export interface RunStatusView {
 export interface RunRecord {
   request: RunRequest;
   state: ActiveRunState;
+  deadlineMs?: number;
   result?: RunResult;
   promise?: Promise<RunResult>;
 }
 
 export type RunEventListener = (tenantId: string, event: string, payload: unknown) => void;
 
+export interface OrchestratorAPIOptions extends FakeRuntimeOptions {
+  postgresDsn?: string;
+}
+
 export class OrchestratorAPI {
   private runbooks: RunbookStore = {};
   private runs: Map<string, RunRecord> = new Map();
   private listeners: Set<RunEventListener> = new Set();
+  private pgStore?: PostgresOrchestratorStore;
+  private shuttingDown = false;
   public readonly runtime: InMemoryRuntime;
 
-  constructor(opts: FakeRuntimeOptions = { asyncApprovals: true, useWallClock: true }) {
+  constructor(opts: OrchestratorAPIOptions = { asyncApprovals: true, useWallClock: true }) {
     this.runtime = new InMemoryRuntime(opts);
-    this.restoreFromSnapshot();
+    if (opts.postgresDsn) {
+      this.pgStore = new PostgresOrchestratorStore(opts.postgresDsn);
+    }
+    const snap = this.runtime.store.loadSnapshot();
+    if (snap) {
+      this.applySnapshot(snap);
+    }
   }
 
-  private restoreFromSnapshot(): void {
-    const snap = this.runtime.store.loadSnapshot();
-    if (!snap) return;
+  /** Initializes optional PostgreSQL store and resumes any pending workflows. */
+  async init(): Promise<void> {
+    if (!this.pgStore) return;
+    await this.pgStore.migrate();
+    const auditRows = await this.pgStore.loadAudit();
+    if (auditRows.length > 0) {
+      this.runtime.store.replaceAuditLog(auditRows);
+    }
+    const snap = await this.pgStore.loadSnapshot();
+    if (snap) {
+      this.applySnapshot(snap);
+    }
+  }
+
+  private applySnapshot(snap: PersistedSnapshot): void {
     for (const rb of snap.runbooks ?? []) {
       this.runbooks[rb.id] = rb;
     }
@@ -64,34 +91,53 @@ export class OrchestratorAPI {
     for (const r of snap.runs ?? []) {
       const rb = this.runbooks[r.runbookId];
       if (!rb) continue;
-      const result: RunResult | undefined =
-        r.state === 'pending_approval' || r.state === 'running'
-          ? undefined
-          : {
-              runId: r.runId,
-              state: r.state as RunResult['state'],
-              reason: r.reason,
-              approvedBy: r.approvedBy,
-              completedSteps: r.completedSteps ?? [],
-              rolledBackSteps: r.rolledBackSteps ?? [],
-            };
-      this.runs.set(r.runId, {
-        request: {
-          runId: r.runId,
-          tenantId: r.tenantId,
-          runbook: rb,
-          targetCi: r.targetCi,
-          params: {},
-          triggeredBy: 'auto',
-        },
-        state: r.state as ActiveRunState,
-        result,
-      });
+      const req: RunRequest = {
+        runId: r.runId,
+        tenantId: r.tenantId,
+        runbook: rb,
+        targetCi: r.targetCi,
+        params: r.params ?? {},
+        triggeredBy: r.triggeredBy ?? 'auto',
+        groupId: r.groupId,
+      };
+      if (r.state === 'pending_approval') {
+        const deadline = r.deadlineMs ?? this.runtime.now() + rb.approval.timeoutMs;
+        const rec: RunRecord = { request: req, state: 'pending_approval', deadlineMs: deadline };
+        this.runs.set(r.runId, rec);
+        rec.promise = runRunbook(this.runtime, req, { resumeApprovalDeadline: deadline }).then((result) => {
+          if (this.shuttingDown) {
+            return result;
+          }
+          rec.result = result;
+          rec.state = result.state;
+          this.persistSnapshot();
+          this.emitEvent(req.tenantId, 'run.updated', this.toStatusView(rec));
+          return result;
+        });
+      } else {
+        const result: RunResult | undefined =
+          r.state === 'running'
+            ? undefined
+            : {
+                runId: r.runId,
+                state: r.state as RunResult['state'],
+                reason: r.reason,
+                approvedBy: r.approvedBy,
+                completedSteps: r.completedSteps ?? [],
+                rolledBackSteps: r.rolledBackSteps ?? [],
+              };
+        this.runs.set(r.runId, {
+          request: req,
+          state: r.state as ActiveRunState,
+          deadlineMs: r.deadlineMs,
+          result,
+        });
+      }
     }
   }
 
-  private persistSnapshot(): void {
-    this.runtime.store.saveSnapshot({
+  private buildSnapshot(): PersistedSnapshot {
+    return {
       runbooks: Object.values(this.runbooks),
       principals: this.runtime.listPrincipals(),
       frozenCIs: this.runtime.exportAllFreezes(),
@@ -103,6 +149,10 @@ export class OrchestratorAPI {
           tenantId: view.tenantId,
           runbookId: view.runbookId,
           targetCi: view.targetCi,
+          params: rec.request.params,
+          triggeredBy: rec.request.triggeredBy,
+          groupId: rec.request.groupId,
+          deadlineMs: rec.deadlineMs,
           state: view.state,
           reason: view.reason,
           approvedBy: view.approvedBy,
@@ -110,7 +160,17 @@ export class OrchestratorAPI {
           rolledBackSteps: view.rolledBackSteps,
         };
       }),
-    });
+    };
+  }
+
+  private persistSnapshot(): void {
+    const snap = this.buildSnapshot();
+    this.runtime.store.saveSnapshot(snap);
+    if (this.pgStore) {
+      this.pgStore.saveSnapshot(snap).catch((err) => {
+        console.warn(`Postgres snapshot save failed: ${(err as Error).message}`);
+      });
+    }
   }
 
   subscribe(fn: RunEventListener): () => void {
@@ -130,6 +190,9 @@ export class OrchestratorAPI {
     }
     this.runbooks[rb.id] = rb;
     this.persistSnapshot();
+    if (this.pgStore) {
+      this.pgStore.saveRunbook(rb).catch(() => {});
+    }
     return rb;
   }
 
@@ -175,13 +238,26 @@ export class OrchestratorAPI {
       rb.approval.requiredForRisk.includes(rb.risk) ||
       rb.approval.requiredForEnvironments.includes(req.targetCi.environment);
 
+    const deadlineMs = needsApproval ? this.runtime.now() + rb.approval.timeoutMs : undefined;
     const record: RunRecord = {
       request: authoritativeReq,
       state: needsApproval ? 'pending_approval' : 'running',
+      deadlineMs,
     };
     this.runs.set(req.runId, record);
 
+    const prevAuditLen = this.runtime.log.length;
+    const flushNewAuditToPg = () => {
+      if (!this.pgStore) return;
+      for (const entry of this.runtime.log.slice(prevAuditLen)) {
+        this.pgStore.appendAudit(entry).catch(() => {});
+      }
+    };
+
     const runPromise = runRunbook(this.runtime, authoritativeReq).then((result) => {
+      if (this.shuttingDown) {
+        return result;
+      }
       record.result = result;
       record.state = result.state;
       if (result.state === 'succeeded' || result.state === 'failed' || result.state === 'rolled_back' || result.state === 'rollback_failed') {
@@ -190,6 +266,7 @@ export class OrchestratorAPI {
         }
       }
       this.persistSnapshot();
+      flushNewAuditToPg();
       this.emitEvent(req.tenantId, 'run.updated', this.toStatusView(record));
       return result;
     });
@@ -270,6 +347,7 @@ export class OrchestratorAPI {
   }
 
   shutdown(): void {
+    this.shuttingDown = true;
     this.persistSnapshot();
     this.runtime.cancelPendingWaiters();
   }

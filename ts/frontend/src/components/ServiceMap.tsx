@@ -32,6 +32,7 @@ function ServiceMap({ tenantId = 'default', refreshTick = 0 }: ServiceMapProps) 
   }, [tenantId, serviceId]);
 
   useEffect(() => {
+    if (refreshTick < 0) return;
     api.getView(serviceId, tenantId).then((data) => {
       setNodes(data.nodes);
       setEdges(data.edges);

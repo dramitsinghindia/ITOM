@@ -11,22 +11,28 @@ export interface ChainedAuditEntry extends AuditEntry {
   hash: string;
 }
 
+export interface PersistedRunItem {
+  runId: string;
+  tenantId: string;
+  runbookId: string;
+  targetCi: { id: string; environment: string };
+  params?: Record<string, string>;
+  triggeredBy?: Principal | 'auto';
+  groupId?: string;
+  deadlineMs?: number;
+  state: string;
+  reason?: string;
+  approvedBy?: string;
+  completedSteps: string[];
+  rolledBackSteps: string[];
+}
+
 export interface PersistedSnapshot {
   runbooks: Runbook[];
   principals: Principal[];
   frozenCIs: string[];
   runHistory: Record<string, number[]>;
-  runs: Array<{
-    runId: string;
-    tenantId: string;
-    runbookId: string;
-    targetCi: { id: string; environment: string };
-    state: string;
-    reason?: string;
-    approvedBy?: string;
-    completedSteps: string[];
-    rolledBackSteps: string[];
-  }>;
+  runs: PersistedRunItem[];
 }
 
 const GENESIS_HASH = '0'.repeat(64);
@@ -71,13 +77,23 @@ export class DurableStore {
   public readonly auditLog: ChainedAuditEntry[] = [];
   private lastHash: string = GENESIS_HASH;
 
-  constructor(dataDir?: string) {
+  private diskWritable = false;
+  private auditSinkUrl?: string;
+
+  constructor(dataDir?: string, auditSinkUrl?: string) {
     this.dataDir = dataDir;
+    this.auditSinkUrl = auditSinkUrl;
     if (dataDir) {
-      fs.mkdirSync(dataDir, { recursive: true });
-      this.auditPath = path.join(dataDir, 'audit.jsonl');
-      this.snapshotPath = path.join(dataDir, 'state.json');
-      this.loadAuditFromDisk();
+      try {
+        fs.mkdirSync(dataDir, { recursive: true });
+        this.auditPath = path.join(dataDir, 'audit.jsonl');
+        this.snapshotPath = path.join(dataDir, 'state.json');
+        this.diskWritable = true;
+        this.loadAuditFromDisk();
+      } catch (err) {
+        console.warn(`DurableStore: disabling disk persistence for '${dataDir}': ${(err as Error).message}`);
+        this.diskWritable = false;
+      }
     }
   }
 
@@ -105,10 +121,30 @@ export class DurableStore {
     };
     this.lastHash = chained.hash;
     this.auditLog.push(chained);
-    if (this.auditPath) {
-      fs.appendFileSync(this.auditPath, JSON.stringify(chained) + '\n', 'utf8');
+    if (this.diskWritable && this.auditPath) {
+      try {
+        fs.appendFileSync(this.auditPath, JSON.stringify(chained) + '\n', 'utf8');
+      } catch (err) {
+        console.warn(`DurableStore: audit append failed: ${(err as Error).message}`);
+      }
+    }
+    if (this.auditSinkUrl) {
+      fetch(this.auditSinkUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(chained),
+      }).catch(() => {});
     }
     return chained;
+  }
+
+  replaceAuditLog(entries: ChainedAuditEntry[]): void {
+    this.auditLog.length = 0;
+    this.lastHash = GENESIS_HASH;
+    for (const e of entries) {
+      this.auditLog.push(e);
+      this.lastHash = e.hash;
+    }
   }
 
   verifyAudit(): { valid: boolean; checked: number; brokenAt?: number } {
@@ -116,10 +152,14 @@ export class DurableStore {
   }
 
   saveSnapshot(snap: PersistedSnapshot): void {
-    if (!this.snapshotPath) return;
-    const tmp = `${this.snapshotPath}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(snap, null, 2), 'utf8');
-    fs.renameSync(tmp, this.snapshotPath);
+    if (!this.diskWritable || !this.snapshotPath) return;
+    try {
+      const tmp = `${this.snapshotPath}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(snap, null, 2), 'utf8');
+      fs.renameSync(tmp, this.snapshotPath);
+    } catch (err) {
+      console.warn(`DurableStore: snapshot save failed: ${(err as Error).message}`);
+    }
   }
 
   loadSnapshot(): PersistedSnapshot | null {

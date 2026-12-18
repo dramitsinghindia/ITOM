@@ -15,8 +15,14 @@ jobs:
       uses: actions/setup-go@v5
       with:
         go-version: '1.24'
-    - name: Test Go Pipeline
-      run: go test -race -v ./go/...
+    - name: Vet & Test Go Pipeline
+      run: |
+        go vet ./go/...
+        go test -race -v ./go/...
+    - name: Vulnerability Check (govulncheck)
+      run: |
+        go install golang.org/x/vuln/cmd/govulncheck@latest
+        govulncheck ./go/...
     - name: Build Go Pipeline
       run: go build -o /tmp/itom-pipeline ./go/cmd/pipeline
 
@@ -31,6 +37,9 @@ jobs:
     - name: Install dependencies
       working-directory: ./ts
       run: npm ci
+    - name: Security Audit
+      working-directory: ./ts
+      run: npm audit --audit-level=high
     - name: Build TypeScript
       working-directory: ./ts
       run: npm run build
@@ -38,7 +47,7 @@ jobs:
       working-directory: ./ts
       run: npm test
 
-  frontend-build:
+  frontend-test-build:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
@@ -49,6 +58,20 @@ jobs:
     - name: Install frontend dependencies
       working-directory: ./ts/frontend
       run: npm install --no-audit --no-fund
-    - name: Build frontend
+    - name: Run Frontend Tests
       working-directory: ./ts/frontend
-      run: npm run build
+      run: CI=true npm test -- --watchAll=false
+    - name: Build Frontend
+      working-directory: ./ts/frontend
+      run: CI=true npm run build
+
+  k8s-and-docker-verify:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Validate Docker Compose Config
+      run: docker compose config --quiet
+    - name: Build Compose Images
+      run: docker compose build
+    - name: Validate Kubernetes Manifests
+      run: kubectl kustomize k8s/overlays/staging > /dev/null

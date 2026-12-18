@@ -3,7 +3,7 @@ WORKDIR /app
 COPY ts/package*.json ./
 RUN npm install --no-audit --no-fund
 COPY ts/tsconfig.json ./
-COPY ts/index.ts ts/server.ts ts/auth.ts ./
+COPY ts/index.ts ts/server.ts ts/auth.ts ts/otlp.ts ./
 COPY ts/orchestrator ./orchestrator
 COPY ts/service-map ./service-map
 COPY ts/glue ./glue
@@ -11,7 +11,7 @@ RUN npm run build
 
 FROM node:20-alpine
 WORKDIR /app
-RUN adduser -D -u 10001 itom
+RUN adduser -D -u 10001 itom && mkdir -p /app/data && chown -R itom:itom /app/data
 USER itom
 COPY --from=builder /app/package.json ./package.json
 COPY --from=builder /app/dist ./dist

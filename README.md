@@ -36,30 +36,125 @@ ts/
 └── frontend/           # React + Tailwind dashboard (Service Map, Alerts, Runbooks)
 ```
 
-## Getting Started
+## Quick Start (Docker Compose)
+
+Run the entire stack (`itom-pipeline`, `itom-orchestrator`, `itom-frontend`, `redis`, `kafka`, `zookeeper`):
+
+```bash
+docker compose up -d --build
+docker compose ps
+```
+
+Exposed endpoints:
+- **Web UI**: `http://localhost:3005` (override with `FRONTEND_HOST_PORT`)
+- **Go Alert Pipeline API**: `http://localhost:8080`
+- **TypeScript Orchestrator & Service Map API**: `http://localhost:8081`
+- **Redis**: `localhost:16379` (override with `REDIS_HOST_PORT`)
+- **Kafka**: `localhost:9092`
+
+Stop the stack:
+
+```bash
+docker compose down
+```
+
+## Typical Usage
+
+### 1. Check Service Readiness
+
+```bash
+curl http://localhost:8080/v1/ready
+curl http://localhost:8081/v1/ready
+```
+
+### 2. Ingest an Alert Storm & Correlate Root Cause
+
+Send a batch of Common Event Model (CEM) events to `POST /v1/events`. Repeats are collapsed by the deduper, and topology-related alerts are correlated into a single incident group with a ranked Root Cause Analysis (RCA) candidate:
+
+```bash
+curl -X POST http://localhost:8080/v1/events \
+  -H "Content-Type: application/json" \
+  -H "X-Tenant-ID: t1" \
+  -d '[
+    {"source_system":"prometheus","node":"app-cart","check_name":"HighLatency","event_class":"latency","severity":"major","summary":"Cart latency elevated"},
+    {"source_system":"zabbix","node":"db-orders","check_name":"Down","event_class":"availability","severity":"critical","summary":"Orders DB unreachable"},
+    {"source_system":"prometheus","node":"app-pay","check_name":"Errors","event_class":"errors","severity":"major","summary":"Payments 5xx spike"},
+    {"source_system":"zabbix","node":"db-orders","check_name":"Down","event_class":"availability","severity":"critical","summary":"Orders DB unreachable (repeat)"}
+  ]'
+```
+
+Inspect the resulting correlation group and pipeline compression metrics:
+
+```bash
+curl -H "X-Tenant-ID: t1" http://localhost:8080/v1/groups
+curl -H "X-Tenant-ID: t1" http://localhost:8080/v1/metrics
+```
+
+### 3. View Service Map & Blast Radius
+
+When the pipeline identifies `db-orders` as the root cause, the webhook updates the service map and computes the downstream blast radius:
+
+```bash
+curl -H "X-Tenant-ID: t1" http://localhost:8081/v1/services/checkout
+curl -H "X-Tenant-ID: t1" "http://localhost:8081/v1/services/checkout/blast-radius?ci_id=db-orders"
+```
+
+Or open **`http://localhost:3005`** in your browser to inspect the interactive **Service Map**, **Alerts** table, and **Runbooks** dashboard (select tenant `t1` in the top-right dropdown).
+
+### 4. Approve & Audit Automated Remediation
+
+High/critical runbooks and production targets pause in `pending_approval` until an authorized `sre_lead` (different from the requester) approves:
+
+```bash
+# List triggered runs (e.g. run-<group_id>-rb2)
+curl -H "X-Tenant-ID: t1" http://localhost:8081/v1/runs
+
+# Approve a pending run
+curl -X POST http://localhost:8081/v1/runs/<run_id>/approve \
+  -H "Content-Type: application/json" \
+  -H "X-Tenant-ID: t1" \
+  -d '{"approver_id":"lead","approve":true,"comment":"Approved for production failover"}'
+
+# Inspect the append-only audit trail
+curl -H "X-Tenant-ID: t1" "http://localhost:8081/v1/audit?run_id=<run_id>"
+```
+
+### 5. Submit a Runbook Manually
+
+```bash
+curl -X POST http://localhost:8081/v1/runs \
+  -H "Content-Type: application/json" \
+  -H "X-Tenant-ID: t1" \
+  -d '{
+    "runbook": {"id": "rb1"},
+    "targetCi": {"id": "app-cart", "environment": "staging"},
+    "params": {"namespace": "shop", "deployment": "cart"},
+    "triggeredBy": {"id": "alice", "tenantId": "t1", "roles": ["runbook:execute"]}
+  }'
+```
+
+### 6. Production Multi-Tenant Authentication
+
+For production deployments, enable fail-closed API key authentication on both services:
+
+- `REQUIRE_AUTH=true`
+- `API_KEYS=key-t1:t1,key-t2:t2`
+- `ORCHESTRATOR_WEBHOOK_KEY=<shared-internal-secret>` (on `itom-pipeline`)
+- `INTERNAL_WEBHOOK_KEY=<shared-internal-secret>` (on `itom-orchestrator`)
+- `RUNBOOK_SIGNING_SECRET=<hmac-secret>` (on `itom-orchestrator`)
+
+Clients authenticate with `-H "X-API-Key: key-t1"` or `-H "Authorization: Bearer key-t1"`. Cross-tenant requests are rejected with `403` / `404`.
+
+## Local Development & Testing
 
 ### Go pipeline
 
 ```bash
-# Run the pipeline server (:8080)
 go run ./go/cmd/pipeline
-
-# Or with Docker Compose (starts pipeline, orchestrator, Redis, Kafka)
-docker compose up
-
-# Run tests
-go test -race -v ./go/...
+go test -v ./go/...
 ```
 
-Pipeline endpoints:
-- `POST /v1/events` — ingest CEM event batches
-- `GET /v1/groups?tenant_id=…` — list correlation groups (tenant-isolated)
-- `GET /v1/groups/:id` — get a group (tenant-isolated)
-- `GET /v1/health` — liveness check
-- `GET /v1/ready` — readiness check
-- `GET /v1/metrics` — pipeline metrics
-
-Environment variables: `PORT`, `TENANT_ID`, `REQUIRE_AUTH`, `API_KEYS` (`key:tenant,...`), `ORCHESTRATOR_WEBHOOK_URL`, `USE_REDIS`, `REDIS_ADDR`, `USE_KAFKA`, `KAFKA_BROKERS`, `CMDB_URL`, `TOPOLOGY_URL`, `MAINTENANCE_URL`, `CHANGES_URL`, `CORS_ORIGIN`.
+Pipeline environment variables: `PORT`, `TENANT_ID`, `REQUIRE_AUTH`, `API_KEYS`, `ORCHESTRATOR_WEBHOOK_URL`, `ORCHESTRATOR_WEBHOOK_KEY`, `USE_REDIS`, `REDIS_ADDR`, `USE_KAFKA`, `KAFKA_BROKERS`, `CMDB_URL`, `TOPOLOGY_URL`, `MAINTENANCE_URL`, `CHANGES_URL`, `CORS_ORIGIN`.
 
 ### TypeScript orchestrator & service map
 
@@ -76,7 +171,7 @@ npm start              # start TS HTTP API (:8081)
 ```bash
 cd ts/frontend
 npm install
-npm start              # start UI on :3000 (proxies /v1/* to :8080, connects to :8081)
+npm start              # local dev server
 npm run build          # production build
 ```
 

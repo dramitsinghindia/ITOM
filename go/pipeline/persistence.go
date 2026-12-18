@@ -17,6 +17,7 @@ import (
 type StoredGroup struct {
 	GroupID      string            `json:"group_id"`
 	TenantID     string            `json:"tenant_id"`
+	Status       string            `json:"status"`
 	OpenedAt     time.Time         `json:"opened_at"`
 	LastActivity time.Time         `json:"last_activity_at"`
 	AlertCount   int               `json:"alert_count"`
@@ -28,17 +29,17 @@ type StoredGroup struct {
 
 // StoredRun is a persisted view of an orchestrator run.
 type StoredRun struct {
-	RunID        string   `json:"run_id"`
-	TenantID     string   `json:"tenant_id"`
-	RunbookID    string   `json:"runbook_id"`
-	TargetCI     string   `json:"target_ci"`
-	State        string   `json:"state"`
-	ApprovedBy   string   `json:"approved_by,omitempty"`
-	Reason       string   `json:"reason,omitempty"`
-	CompletedSteps []string `json:"completed_steps"`
-	RolledBackSteps []string `json:"rolled_back_steps"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	RunID           string    `json:"run_id"`
+	TenantID        string    `json:"tenant_id"`
+	RunbookID       string    `json:"runbook_id"`
+	TargetCI        string    `json:"target_ci"`
+	State           string    `json:"state"`
+	ApprovedBy      string    `json:"approved_by,omitempty"`
+	Reason          string    `json:"reason,omitempty"`
+	CompletedSteps  []string  `json:"completed_steps"`
+	RolledBackSteps []string  `json:"rolled_back_steps"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
 }
 
 // StoredAuditEntry is a persisted audit log entry.
@@ -54,42 +55,91 @@ type StoredAuditEntry struct {
 // MemPersistence is an in-memory implementation of alert group, run, and audit
 // persistence. All methods are safe for concurrent use.
 type MemPersistence struct {
-	mu      sync.RWMutex
-	groups  map[string]*StoredGroup // groupID -> group
-	runs    map[string]*StoredRun   // runID -> run
-	audit   []*StoredAuditEntry
-	byTenant map[string][]string // tenantID -> groupIDs
+	mu          sync.RWMutex
+	groups      map[string]*StoredGroup // groupID -> group
+	runs        map[string]*StoredRun   // runID -> run
+	audit       []*StoredAuditEntry
+	byTenant    map[string][]string // tenantID -> groupIDs
 	byTenantRun map[string][]string // tenantID -> runIDs
 }
 
 func NewMemPersistence() *MemPersistence {
 	return &MemPersistence{
-		groups:     map[string]*StoredGroup{},
-		runs:       map[string]*StoredRun{},
-		audit:      []*StoredAuditEntry{},
-		byTenant:   map[string][]string{},
+		groups:      map[string]*StoredGroup{},
+		runs:        map[string]*StoredRun{},
+		audit:       []*StoredAuditEntry{},
+		byTenant:    map[string][]string{},
 		byTenantRun: map[string][]string{},
 	}
 }
 
-// StoreGroup upserts a correlation group.
-func (p *MemPersistence) StoreGroup(ctx context.Context, g *Group) error {
+func cloneCandidate(c RCACandidate) RCACandidate {
+	cp := c
+	if c.Features != nil {
+		cp.Features = make(map[string]float64, len(c.Features))
+		for k, v := range c.Features {
+			cp.Features[k] = v
+		}
+	}
+	return cp
+}
+
+func cloneStoredGroup(g *StoredGroup) *StoredGroup {
+	cp := *g
+	alerts := make(map[string]*Alert, len(g.Alerts))
+	for fp, a := range g.Alerts {
+		c := *a
+		alerts[fp] = &c
+	}
+	cp.Alerts = alerts
+	if g.RootCause != nil {
+		rc := cloneCandidate(*g.RootCause)
+		cp.RootCause = &rc
+	}
+	if g.Candidates != nil {
+		cp.Candidates = make([]RCACandidate, len(g.Candidates))
+		for i, c := range g.Candidates {
+			cp.Candidates[i] = cloneCandidate(c)
+		}
+	} else {
+		cp.Candidates = []RCACandidate{}
+	}
+	return &cp
+}
+
+// StoreGroup upserts a correlation group and removes any groups merged into it.
+func (p *MemPersistence) StoreGroup(_ context.Context, g *Group) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	status := g.Status
+	if status == "" {
+		status = "open"
+	}
 	sg := &StoredGroup{
 		GroupID:      g.GroupID,
 		TenantID:     g.TenantID,
+		Status:       status,
 		OpenedAt:     g.OpenedAt,
 		LastActivity: g.LastActivity,
 		AlertCount:   len(g.Alerts),
 		RawEvents:    g.RawEvents,
-		RootCause:    g.RootCause,
-		Candidates:   g.Candidates,
-		Alerts:       map[string]*Alert{},
+		Alerts:       make(map[string]*Alert, len(g.Alerts)),
+		Candidates:   make([]RCACandidate, 0, len(g.Candidates)),
+	}
+	if g.RootCause != nil {
+		rc := cloneCandidate(*g.RootCause)
+		sg.RootCause = &rc
+	}
+	for _, c := range g.Candidates {
+		sg.Candidates = append(sg.Candidates, cloneCandidate(c))
 	}
 	for fp, a := range g.Alerts {
 		cp := *a
 		sg.Alerts[fp] = &cp
+	}
+	for _, mergedID := range g.MergedGroupIDs {
+		delete(p.groups, mergedID)
+		p.byTenant[g.TenantID] = removeItem(p.byTenant[g.TenantID], mergedID)
 	}
 	p.groups[g.GroupID] = sg
 	p.byTenant[g.TenantID] = appendUnique(p.byTenant[g.TenantID], g.GroupID)
@@ -97,56 +147,43 @@ func (p *MemPersistence) StoreGroup(ctx context.Context, g *Group) error {
 }
 
 // GetGroup returns a stored group by ID.
-func (p *MemPersistence) GetGroup(ctx context.Context, groupID string) (*StoredGroup, bool, error) {
+func (p *MemPersistence) GetGroup(_ context.Context, groupID string) (*StoredGroup, bool, error) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	g, ok := p.groups[groupID]
 	if !ok {
 		return nil, false, nil
 	}
-	cp := *g
-	alerts := map[string]*Alert{}
-	for fp, a := range g.Alerts {
-		c := *a
-		alerts[fp] = &c
-	}
-	cp.Alerts = alerts
-	return &cp, true, nil
+	return cloneStoredGroup(g), true, nil
 }
 
 // ListGroups returns all stored groups for a tenant.
-func (p *MemPersistence) ListGroups(ctx context.Context, tenantID string) ([]*StoredGroup, error) {
+func (p *MemPersistence) ListGroups(_ context.Context, tenantID string) ([]*StoredGroup, error) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	var out []*StoredGroup
+	out := []*StoredGroup{}
 	for _, id := range p.byTenant[tenantID] {
 		g, ok := p.groups[id]
 		if !ok {
 			continue
 		}
-		cp := *g
-		alerts := map[string]*Alert{}
-		for fp, a := range g.Alerts {
-			c := *a
-			alerts[fp] = &c
-		}
-		cp.Alerts = alerts
-		out = append(out, &cp)
+		out = append(out, cloneStoredGroup(g))
 	}
 	return out, nil
 }
 
 // StoreRun upserts a run record.
-func (p *MemPersistence) StoreRun(ctx context.Context, run *StoredRun) error {
+func (p *MemPersistence) StoreRun(_ context.Context, run *StoredRun) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.runs[run.RunID] = run
+	cp := *run
+	p.runs[run.RunID] = &cp
 	p.byTenantRun[run.TenantID] = appendUnique(p.byTenantRun[run.TenantID], run.RunID)
 	return nil
 }
 
 // GetRun returns a stored run by ID.
-func (p *MemPersistence) GetRun(ctx context.Context, runID string) (*StoredRun, bool, error) {
+func (p *MemPersistence) GetRun(_ context.Context, runID string) (*StoredRun, bool, error) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	r, ok := p.runs[runID]
@@ -158,10 +195,10 @@ func (p *MemPersistence) GetRun(ctx context.Context, runID string) (*StoredRun, 
 }
 
 // ListRuns returns all stored runs for a tenant.
-func (p *MemPersistence) ListRuns(ctx context.Context, tenantID string) ([]*StoredRun, error) {
+func (p *MemPersistence) ListRuns(_ context.Context, tenantID string) ([]*StoredRun, error) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	var out []*StoredRun
+	out := []*StoredRun{}
 	for _, id := range p.byTenantRun[tenantID] {
 		r, ok := p.runs[id]
 		if !ok {
@@ -174,18 +211,19 @@ func (p *MemPersistence) ListRuns(ctx context.Context, tenantID string) ([]*Stor
 }
 
 // AppendAudit appends an audit entry.
-func (p *MemPersistence) AppendAudit(ctx context.Context, entry *StoredAuditEntry) error {
+func (p *MemPersistence) AppendAudit(_ context.Context, entry *StoredAuditEntry) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.audit = append(p.audit, entry)
+	cp := *entry
+	p.audit = append(p.audit, &cp)
 	return nil
 }
 
 // ListAudit returns audit entries, optionally filtered by run ID and tenant.
-func (p *MemPersistence) ListAudit(ctx context.Context, tenantID, runID string, limit int) ([]*StoredAuditEntry, error) {
+func (p *MemPersistence) ListAudit(_ context.Context, tenantID, runID string, limit int) ([]*StoredAuditEntry, error) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	var out []*StoredAuditEntry
+	out := []*StoredAuditEntry{}
 	count := 0
 	for i := len(p.audit) - 1; i >= 0; i-- {
 		e := p.audit[i]
@@ -210,14 +248,14 @@ func (p *MemPersistence) ListAudit(ctx context.Context, tenantID, runID string, 
 }
 
 // GroupsCount returns the total number of stored groups.
-func (p *MemPersistence) GroupsCount(ctx context.Context) int {
+func (p *MemPersistence) GroupsCount(_ context.Context) int {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return len(p.groups)
 }
 
 // RunsCount returns the total number of stored runs.
-func (p *MemPersistence) RunsCount(ctx context.Context) int {
+func (p *MemPersistence) RunsCount(_ context.Context) int {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return len(p.runs)
@@ -230,4 +268,14 @@ func appendUnique(slice []string, item string) []string {
 		}
 	}
 	return append(slice, item)
+}
+
+func removeItem(slice []string, item string) []string {
+	out := slice[:0]
+	for _, s := range slice {
+		if s != item {
+			out = append(out, s)
+		}
+	}
+	return out
 }

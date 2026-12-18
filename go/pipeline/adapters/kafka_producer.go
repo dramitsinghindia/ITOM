@@ -5,6 +5,7 @@ package adapters
 
 import (
 	"context"
+	"time"
 
 	"github.com/segmentio/kafka-go"
 	"itom/go/pipeline"
@@ -12,28 +13,31 @@ import (
 
 // KafkaProducer is a pipeline.Producer backed by Kafka.
 //
-// Messages are produced to the configured topic and keyed by tenant|fingerprint
-// so that all alerts for the same fingerprint land on one partition in order.
+// Messages are produced to the requested topic (or defaultTopic when empty)
+// and keyed by tenant|fingerprint so that all alerts for the same fingerprint
+// land on one partition in order.
 type KafkaProducer struct {
-	writer *kafka.Writer
+	writer       *kafka.Writer
+	defaultTopic string
 }
 
-func NewKafkaProducer(brokers []string, topic string) *KafkaProducer {
+func NewKafkaProducer(brokers []string, defaultTopic string) *KafkaProducer {
 	return &KafkaProducer{
+		defaultTopic: defaultTopic,
 		writer: &kafka.Writer{
-			Addr:         kafka.TCP(brokers...),
-			Topic:        topic,
-			Balancer:     &kafka.Hash{},
-			BatchTimeout: 10 * time.Millisecond,
+			Addr:                   kafka.TCP(brokers...),
+			Balancer:               &kafka.Hash{},
+			BatchTimeout:           10 * time.Millisecond,
+			RequiredAcks:           kafka.RequireAll,
+			AllowAutoTopicCreation: true,
 		},
 	}
 }
 
 func (k *KafkaProducer) Produce(ctx context.Context, topic, key string, value []byte) error {
-	// Override topic if provided at produce time; otherwise use configured topic.
 	t := topic
 	if t == "" {
-		t = k.writer.Topic
+		t = k.defaultTopic
 	}
 	msg := kafka.Message{
 		Topic: t,

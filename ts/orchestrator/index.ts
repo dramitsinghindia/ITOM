@@ -18,5 +18,5 @@ export {
   type RunState,
   type ParamType,
 } from './orchestrator';
-export { InMemoryRuntime, type FakeRuntimeOptions } from './runtime';
-export { OrchestratorAPI, type makeHandlers } from './orchestrator-api';
+export { InMemoryRuntime, signRunbook, type FakeRuntimeOptions } from './runtime';
+export { OrchestratorAPI, makeHandlers, type ActiveRunState, type RunStatusView, type RunRecord } from './orchestrator-api';

@@ -1,12 +1,6 @@
 // ts/glue/pipeline-orchestrator-glue.test.ts - tests for the glue layer.
 
-import {
-  runRunbook,
-  Runbook,
-  RunRequest,
-  Principal,
-  Runtime,
-} from '../orchestrator/orchestrator';
+import { Runbook } from '../orchestrator/orchestrator';
 import { InMemoryRuntime } from '../orchestrator/runtime';
 import { PipelineOrchestratorGlue, CorrelatedGroup } from './pipeline-orchestrator-glue';
 
@@ -22,7 +16,7 @@ async function main() {
     risk: 'medium',
     enabled: true,
     signature: 'sig',
-    parameters: [],
+    parameters: [{ name: 'namespace', type: 'k8s_name' }],
     approval: {
       requiredForRisk: ['high', 'critical'],
       requiredForEnvironments: [],
@@ -31,17 +25,20 @@ async function main() {
     },
     maxRunsPerCiPerHour: 10,
     steps: [
-      { id: 'restart', action: 'k8s.rollout_restart', args: {}, timeoutMs: 300_000 },
+      { id: 'restart', action: 'k8s.rollout_restart', args: { ns: '{{namespace}}' }, timeoutMs: 300_000 },
     ],
   };
 
   const glue = new PipelineOrchestratorGlue(rt);
   glue.registerRunbook(rb);
-  glue.addMapping({ ciClass: 'database', runbookId: 'rb-db-restart', autoApprove: true });
+  glue.registerCi('ci-db', { ciClass: 'database', environment: 'prod', defaultParams: { namespace: 'orders' } });
+  glue.registerCi('ci-web', { ciClass: 'service', environment: 'staging' });
+  glue.addMapping({ ciClass: 'database', runbookId: 'rb-db-restart', environment: 'prod', minScore: 0.7, autoApprove: true });
 
   const group: CorrelatedGroup = {
     group_id: 'g1',
     tenant_id: 't1',
+    status: 'open',
     opened_at: new Date().toISOString(),
     last_activity_at: new Date().toISOString(),
     root_cause: { ci_id: 'ci-db', score: 0.85, features: {} },
@@ -52,7 +49,28 @@ async function main() {
   check(runIds.length === 1, 'one run submitted');
   const result = glue.getRun(runIds[0]);
   check(result !== undefined, 'run result recorded');
-  check(result!.state === 'succeeded', 'run succeeded (no approval needed in prod env mapping)');
+  check(result!.state === 'succeeded', 'run succeeded');
+  check(rt.calls[0].call.args.ns === 'orders', 'defaultParams propagated');
+
+  // Re-processing the same group must be idempotent
+  const repeat = await glue.processGroup(group);
+  check(repeat.length === 0, 'duplicate group publication is idempotent');
+
+  // Score below minScore -> skipped
+  const lowScore = await glue.processGroup({
+    ...group,
+    group_id: 'g-low',
+    root_cause: { ci_id: 'ci-db', score: 0.4, features: {} },
+  });
+  check(lowScore.length === 0, 'low RCA score skipped');
+
+  // CI class mismatch -> skipped
+  const wrongClass = await glue.processGroup({
+    ...group,
+    group_id: 'g-web',
+    root_cause: { ci_id: 'ci-web', score: 0.9, features: {} },
+  });
+  check(wrongClass.length === 0, 'ciClass mismatch skipped');
 
   // Group without root cause -> no runs
   const empty = await glue.processGroup({

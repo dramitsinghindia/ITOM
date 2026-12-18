@@ -5,7 +5,13 @@ info:
   description: API for the ITOM alert pipeline and orchestrator
 servers:
   - url: http://localhost:8080
-    description: Local development
+    description: Alert pipeline service
+  - url: http://localhost:8081
+    description: Orchestrator and service map service
+security:
+  - ApiKeyAuth: []
+  - BearerAuth: []
+  - TenantHeader: []
 paths:
   /v1/events:
     post:
@@ -64,7 +70,8 @@ paths:
           description: Group not found
   /v1/health:
     get:
-      summary: Health check
+      summary: Liveness health check
+      security: []
       responses:
         '200':
           description: OK
@@ -72,6 +79,19 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HealthResponse'
+  /v1/ready:
+    get:
+      summary: Readiness check
+      security: []
+      responses:
+        '200':
+          description: Ready
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+        '503':
+          description: Not ready
   /v1/metrics:
     get:
       summary: Basic metrics
@@ -83,6 +103,17 @@ paths:
               schema:
                 $ref: '#/components/schemas/MetricsResponse'
   /v1/runs:
+    get:
+      summary: List runs for the authenticated tenant
+      responses:
+        '200':
+          description: List of runs
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/RunResult'
     post:
       summary: Submit a runbook run
       requestBody:
@@ -93,7 +124,13 @@ paths:
               $ref: '#/components/schemas/RunRequest'
       responses:
         '200':
-          description: Run result
+          description: Run completed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RunResult'
+        '202':
+          description: Run pending human approval
           content:
             application/json:
               schema:
@@ -240,6 +277,9 @@ components:
           type: string
         tenant_id:
           type: string
+        status:
+          type: string
+          enum: [open, resolved, merged]
         opened_at:
           type: string
           format: date-time
@@ -403,7 +443,7 @@ components:
           type: string
         state:
           type: string
-          enum: [rejected, aborted, succeeded, failed, rolled_back, rollback_failed]
+          enum: [pending_approval, running, rejected, aborted, succeeded, failed, rolled_back, rollback_failed]
         reason:
           type: string
         approved_by:
@@ -500,3 +540,15 @@ components:
           type: array
           items:
             type: string
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+    BearerAuth:
+      type: http
+      scheme: bearer
+    TenantHeader:
+      type: apiKey
+      in: header
+      name: X-Tenant-ID

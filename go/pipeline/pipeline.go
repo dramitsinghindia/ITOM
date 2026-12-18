@@ -31,6 +31,15 @@ const (
 	SevClear    Severity = "clear"
 )
 
+func ValidSeverity(s Severity) bool {
+	switch s {
+	case SevCritical, SevMajor, SevMinor, SevWarning, SevInfo, SevClear:
+		return true
+	default:
+		return false
+	}
+}
+
 var severityWeight = map[Severity]float64{
 	SevCritical: 1.0, SevMajor: 0.75, SevMinor: 0.5, SevWarning: 0.3, SevInfo: 0.1,
 }
@@ -139,11 +148,23 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid payload", http.StatusBadRequest)
 		return
 	}
+	if dec.More() {
+		http.Error(w, "invalid payload: unexpected trailing data", http.StatusBadRequest)
+		return
+	}
+	if len(batch) == 0 {
+		http.Error(w, "empty event batch", http.StatusBadRequest)
+		return
+	}
 	now := g.Now()
 	for i := range batch {
 		e := &batch[i]
 		if e.CheckName == "" || e.Node == "" || e.Severity == "" {
 			http.Error(w, fmt.Sprintf("event %d: check_name, node and severity are required", i), http.StatusUnprocessableEntity)
+			return
+		}
+		if !ValidSeverity(e.Severity) {
+			http.Error(w, fmt.Sprintf("event %d: invalid severity %q", i, e.Severity), http.StatusUnprocessableEntity)
 			return
 		}
 		e.TenantID = tenantID // overwrite whatever the client sent
@@ -152,14 +173,20 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if e.ObservedAt.IsZero() || e.ObservedAt.After(now.Add(5*time.Minute)) {
 			e.ObservedAt = now // reject clock skew from the future
 		}
-		if ci, ok := g.CIs.Resolve(r.Context(), tenantID, e.Node, e.Labels); ok {
-			e.CIID = ci
+		if g.CIs != nil {
+			if ci, ok := g.CIs.Resolve(r.Context(), tenantID, e.Node, e.Labels); ok {
+				e.CIID = ci
+			}
 		}
 		e.Fingerprint = Fingerprint(e)
 	}
 	for i := range batch {
 		e := &batch[i]
-		payload, _ := json.Marshal(e)
+		payload, err := json.Marshal(e)
+		if err != nil {
+			http.Error(w, "failed to encode event", http.StatusInternalServerError)
+			return
+		}
 		// Keyed by tenant + fingerprint: every repeat of one alert lands on one
 		// partition, in order, and so on one dedup worker.
 		if err := g.Producer.Produce(r.Context(), TopicNormalized, e.TenantID+"|"+e.Fingerprint, payload); err != nil {
@@ -309,12 +336,14 @@ type RCACandidate struct {
 type Group struct {
 	GroupID      string            `json:"group_id"`
 	TenantID     string            `json:"tenant_id"`
+	Status       string            `json:"status"`
 	OpenedAt     time.Time         `json:"opened_at"`
 	LastActivity time.Time         `json:"last_activity_at"`
 	Alerts       map[string]*Alert `json:"alerts"` // by fingerprint
 	RawEvents    int64             `json:"raw_event_count"`
-	RootCause    *RCACandidate     `json:"root_cause,omitempty"`
-	Candidates   []RCACandidate    `json:"rca_candidates"`
+	RootCause      *RCACandidate     `json:"root_cause,omitempty"`
+	Candidates     []RCACandidate    `json:"rca_candidates"`
+	MergedGroupIDs []string          `json:"merged_group_ids,omitempty"`
 
 	// deps caches each member CI's dependency closure for the group's lifetime.
 	deps map[string]map[string]int
@@ -370,7 +399,7 @@ func (c *Correlator) Handle(ctx context.Context, a *Alert) (*Group, error) {
 	var g *Group
 	switch len(matches) {
 	case 0:
-		g = &Group{GroupID: newID(), TenantID: a.TenantID, OpenedAt: a.FirstSeen,
+		g = &Group{GroupID: newID(), TenantID: a.TenantID, Status: "open", OpenedAt: a.FirstSeen,
 			Alerts: map[string]*Alert{}, deps: map[string]map[string]int{}}
 		c.groups[a.TenantID] = append(c.groups[a.TenantID], g)
 	default:
@@ -436,6 +465,9 @@ func (c *Correlator) merge(dst, src *Group) {
 	if src.LastActivity.After(dst.LastActivity) {
 		dst.LastActivity = src.LastActivity
 	}
+	src.Status = "merged"
+	dst.MergedGroupIDs = append(dst.MergedGroupIDs, src.GroupID)
+	dst.MergedGroupIDs = append(dst.MergedGroupIDs, src.MergedGroupIDs...)
 	open := c.groups[dst.TenantID][:0]
 	for _, g := range c.groups[dst.TenantID] {
 		if g != src {
@@ -494,6 +526,11 @@ func (c *Correlator) score(ctx context.Context, g *Group) {
 			coverage = float64(dependents) / float64(len(byCI)-1)
 		}
 		earliness := 1 - float64(x.first.Sub(g.OpenedAt))/float64(span)
+		if earliness < 0 {
+			earliness = 0
+		} else if earliness > 1 {
+			earliness = 1
+		}
 		change := 0.0
 		if c.Changes != nil && c.Changes.RecentChange(ctx, g.TenantID, ci, g.OpenedAt.Add(-c.Cfg.ChangeLook)) {
 			change = 1
@@ -523,12 +560,16 @@ func (c *Correlator) resolve(ctx context.Context, a *Alert) (*Group, error) {
 			continue
 		}
 		g.Alerts[a.Fingerprint] = a
+		if a.LastSeen.After(g.LastActivity) {
+			g.LastActivity = a.LastSeen
+		}
 		for _, m := range g.Alerts {
 			if m.State != StateResolved {
 				return g, c.publish(ctx, g) // still active members
 			}
 		}
 		// Every member cleared: close the group and drop it from memory.
+		g.Status = "resolved"
 		open := c.groups[a.TenantID][:0]
 		for _, x := range c.groups[a.TenantID] {
 			if x != g {

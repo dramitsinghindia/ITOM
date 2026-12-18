@@ -5,9 +5,13 @@
   "private": true,
   "scripts": {
     "build": "tsc",
+    "start": "ts-node server.ts",
+    "start:dist": "node dist/server.js",
     "test:orchestrator": "ts-node orchestrator/orchestrator.test.ts",
     "test:glue": "ts-node glue/pipeline-orchestrator-glue.test.ts",
-    "test": "npm run test:orchestrator && npm run test:glue"
+    "test:service-map": "ts-node service-map/service-map.test.ts",
+    "test:server": "ts-node server.test.ts",
+    "test": "npm run test:orchestrator && npm run test:glue && npm run test:service-map && npm run test:server"
   },
   "devDependencies": {
     "typescript": "^5.4.0",

@@ -6,6 +6,10 @@
 package adapters
 
 import (
+	"errors"
+	"net/http"
+	"strings"
+
 	"itom/go/pipeline"
 )
 
@@ -13,26 +17,34 @@ import (
 type Production struct {
 	Producer       *KafkaProducer
 	Store          *RedisStore
-	TenantResolver *HeaderTenant
+	TenantResolver pipeline.TenantResolver
 	CIs            *CMDBCIResolver
 	Topology       *TopologyService
 	Maintenance    *MaintenanceChecker
 	Changes        *ChangeLookup
 }
 
-// HeaderTenant resolves the tenant from an HTTP header (mTLS SPIFFE or API key).
+// HeaderTenant resolves the tenant from an HTTP header (set by mTLS/SPIFFE proxy).
 type HeaderTenant struct {
 	Header string
 }
 
-func (h HeaderTenant) Resolve(req any) (string, error) {
-	// This is a compatibility shim; in production the tenant comes from mTLS.
-	return "", nil
+func (h HeaderTenant) Resolve(r *http.Request) (string, error) {
+	header := h.Header
+	if header == "" {
+		header = "X-Tenant-ID"
+	}
+	t := strings.TrimSpace(r.Header.Get(header))
+	if t == "" {
+		return "", errors.New("missing tenant header")
+	}
+	return t, nil
 }
 
 // compile-time checks
 var _ pipeline.Producer = (*KafkaProducer)(nil)
 var _ pipeline.DedupStore = (*RedisStore)(nil)
+var _ pipeline.TenantResolver = HeaderTenant{}
 var _ pipeline.CIResolver = (*CMDBCIResolver)(nil)
 var _ pipeline.Topology = (*TopologyService)(nil)
 var _ pipeline.MaintenanceChecker = (*MaintenanceChecker)(nil)

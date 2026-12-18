@@ -9,8 +9,10 @@ package pipeline
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -57,17 +59,72 @@ func (f FixedTenant) Resolve(_ *http.Request) (string, error) {
 }
 
 // HeaderTenant resolves the tenant from a request header (e.g. X-Tenant-ID).
-// In production this would be derived from mTLS/SPIFFE or an API key.
+// In production this should only be trusted behind an authenticating proxy/mTLS.
 type HeaderTenant struct {
 	Header string
 }
 
 func (h HeaderTenant) Resolve(r *http.Request) (string, error) {
-	t := r.Header.Get(h.Header)
+	t := strings.TrimSpace(r.Header.Get(h.Header))
 	if t == "" {
 		return "", errors.New("missing tenant header")
 	}
 	return t, nil
+}
+
+// APIKeyTenant maps verified API keys (via X-API-Key or Authorization: Bearer)
+// to tenant IDs using constant-time comparison. Fails closed when missing or invalid.
+type APIKeyTenant struct {
+	Keys map[string]string // apiKey -> tenantID
+}
+
+func (a APIKeyTenant) Resolve(r *http.Request) (string, error) {
+	token := strings.TrimSpace(r.Header.Get("X-API-Key"))
+	if token == "" {
+		auth := strings.TrimSpace(r.Header.Get("Authorization"))
+		if len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+			token = strings.TrimSpace(auth[7:])
+		}
+	}
+	if token == "" {
+		return "", errors.New("missing credentials")
+	}
+	var matchedTenant string
+	matched := false
+	for k, tenant := range a.Keys {
+		if subtle.ConstantTimeCompare([]byte(token), []byte(k)) == 1 {
+			matchedTenant = tenant
+			matched = true
+		}
+	}
+	if !matched || matchedTenant == "" {
+		return "", errors.New("invalid credentials")
+	}
+	return matchedTenant, nil
+}
+
+// DevTenantResolver supports API key authentication when configured, and
+// otherwise resolves X-Tenant-ID header (falling back to DefaultTenant if non-empty).
+type DevTenantResolver struct {
+	APIKeys       map[string]string
+	RequireAuth   bool
+	DefaultTenant string
+}
+
+func (d DevTenantResolver) Resolve(r *http.Request) (string, error) {
+	if len(d.APIKeys) > 0 || d.RequireAuth {
+		return APIKeyTenant{Keys: d.APIKeys}.Resolve(r)
+	}
+	if t := strings.TrimSpace(r.Header.Get("X-Tenant-ID")); t != "" {
+		return t, nil
+	}
+	if t := strings.TrimSpace(r.URL.Query().Get("tenant_id")); t != "" && r.Method == http.MethodGet {
+		return t, nil
+	}
+	if d.DefaultTenant != "" {
+		return d.DefaultTenant, nil
+	}
+	return "", errors.New("missing tenant identity")
 }
 
 // ---------- CIResolver ----------

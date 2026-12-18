@@ -143,7 +143,16 @@ export async function runRunbook(rt: Runtime, req: RunRequest): Promise<RunResul
   });
 
   // ---- 1. Preflight: every check fails closed ----
+  if (!runId || !tenantId || !req.targetCi?.id || !req.targetCi?.environment) {
+    return finish('rejected', 'missing required run identifiers or target CI');
+  }
   if (!rb.enabled) return finish('rejected', 'runbook is disabled');
+  if (!Array.isArray(rb.steps) || rb.steps.length === 0) {
+    return finish('rejected', 'runbook has no steps');
+  }
+  if (rb.maxRunsPerCiPerHour <= 0) {
+    return finish('rejected', 'runbook maxRunsPerCiPerHour must be positive');
+  }
   if (!(await rt.verifySignature(rb))) return finish('rejected', 'runbook signature is invalid');
 
   if (req.triggeredBy !== 'auto') {
@@ -185,8 +194,8 @@ export async function runRunbook(rt: Runtime, req: RunRequest): Promise<RunResul
 
   if (needsApproval) {
     const deadline = rt.now() + rb.approval.timeoutMs;
-    await rt.requestApproval(req, rb.approval.approverRoles, deadline);
     await audit('approval.requested', { approverRoles: rb.approval.approverRoles, deadline });
+    await rt.requestApproval(req, rb.approval.approverRoles, deadline);
 
     let approvedBy: string | undefined;
     while (approvedBy === undefined) {
@@ -239,7 +248,7 @@ export async function runRunbook(rt: Runtime, req: RunRequest): Promise<RunResul
     if (policy === 'abort') return finish('failed', `step '${step.id}' failed: ${res.error ?? 'unknown error'}`);
 
     // ---- 4. Roll back completed steps, newest first ----
-    for (const u of undo.reverse()) {
+    for (const u of [...undo].reverse()) {
       await audit('rollback.started', { step: u.stepId, action: u.call.action });
       let r: StepResult;
       try {

@@ -4,6 +4,13 @@ metadata:
   name: itom
 
 ---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: itom-pipeline
+  namespace: itom
+
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -21,14 +28,31 @@ spec:
       labels:
         app: itom-pipeline
     spec:
+      serviceAccountName: itom-pipeline
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
       - name: itom-pipeline
         image: itom-pipeline:latest
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+              - ALL
         ports:
         - containerPort: 8080
         env:
+        - name: PORT
+          value: "8080"
         - name: TENANT_ID
           value: "default"
+        - name: REQUIRE_AUTH
+          value: "true"
         - name: REDIS_ADDR
           value: "redis:6379"
         - name: KAFKA_BROKERS
@@ -48,7 +72,7 @@ spec:
           periodSeconds: 10
         readinessProbe:
           httpGet:
-            path: /v1/health
+            path: /v1/ready
             port: 8080
           initialDelaySeconds: 5
           periodSeconds: 5

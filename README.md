@@ -8,7 +8,7 @@ ITOM (IT Operations Management) system — alert pipeline, runbook orchestration
 Alert sources → pipeline (Go): ingest → fingerprint → dedup → correlate → RCA
                                               ↓
                                     correlated group + root cause CI
-                                              ↓
+                                              ↓ (webhook / glue)
                               orchestrator (TypeScript): approved runbook + rollback
                                               ↓
                               service map (TypeScript): blast radius, layout, health
@@ -17,36 +17,23 @@ Alert sources → pipeline (Go): ingest → fingerprint → dedup → correlate 
 ## Repository Layout
 
 ```
-go/pipeline/          # Go alert pipeline (ingestion, dedup, correlation, RCA)
-├── pipeline.go       # core pipeline (Event, Gateway, Deduper, Correlator, etc.)
-├── pipeline_test.go  # tests
-├── mem_ports.go      # in-memory port implementations
-├── demo.go           # RunDemo() end-to-end demo
-├── gateway.go        # HTTP ingestion gateway
-├── persistence.go    # in-memory persistence (groups, runs, audit)
-├── server.go         # HTTP server with routes
-└── main.go           # entry point
+go/
+├── cmd/pipeline/       # Go pipeline HTTP service entry point (env config + graceful shutdown)
+└── pipeline/           # Go alert pipeline core (ingestion, dedup, correlation, RCA)
+    ├── pipeline.go     # core pipeline (Event, Gateway, Deduper, Correlator, etc.)
+    ├── mem_ports.go    # in-memory ports + APIKeyTenant / DevTenantResolver
+    ├── persistence.go  # thread-safe in-memory persistence (groups, runs, audit)
+    ├── server.go       # HTTP server with auth, security headers, wired pipeline, webhook
+    ├── demo.go         # RunDemo() end-to-end demo
+    ├── Dockerfile
+    └── adapters/       # Redis, Kafka, CMDB, Topology, Maintenance, Change HTTP adapters
 
-ts/orchestrator/      # TypeScript runbook orchestrator
-├── orchestrator.ts   # core: runRunbook, RBAC, approval, rollback, audit
-├── orchestrator.test.ts
-├── runtime.ts        # in-memory Runtime for demos/tests
-├── orchestrator-api.ts # HTTP API around orchestrator
-└── index.ts
-
-ts/service-map/       # TypeScript service map
-├── topology-utils.ts # blast radius, layered layout, health updates
-├── service-map.ts    # map business logic
-├── service-map-api.ts # HTTP API handlers
-└── index.ts
-
-ts/glue/              # pipeline → orchestrator glue
-├── pipeline-orchestrator-glue.ts
-├── pipeline-orchestrator-glue.test.ts
-└── index.ts
-
-docker-compose.yml    # deploy the pipeline service
-go.mod                # Go module
+ts/
+├── server.ts           # Unified HTTP server for Orchestrator, Service Map & Glue (:8081)
+├── orchestrator/       # Runbook orchestrator (RBAC, approval gates, HMAC signatures, rollback)
+├── service-map/        # Service map (blast radius, layered layout, health updates)
+├── glue/               # Pipeline → orchestrator glue with CI metadata & idempotency
+└── frontend/           # React + Tailwind dashboard (Service Map, Alerts, Runbooks)
 ```
 
 ## Getting Started
@@ -54,39 +41,44 @@ go.mod                # Go module
 ### Go pipeline
 
 ```bash
-# Run the pipeline server
-go run ./go/pipeline
+# Run the pipeline server (:8080)
+go run ./go/cmd/pipeline
 
-# Or with Docker Compose
+# Or with Docker Compose (starts pipeline, orchestrator, Redis, Kafka)
 docker compose up
 
 # Run tests
-go test ./go/pipeline
+go test -race -v ./go/...
 ```
 
-The pipeline exposes:
+Pipeline endpoints:
 - `POST /v1/events` — ingest CEM event batches
-- `GET /v1/groups?tenant_id=…` — list correlation groups
-- `GET /v1/groups/:id` — get a group
-- `GET /v1/health` — health check
-- `GET /v1/metrics` — basic metrics
+- `GET /v1/groups?tenant_id=…` — list correlation groups (tenant-isolated)
+- `GET /v1/groups/:id` — get a group (tenant-isolated)
+- `GET /v1/health` — liveness check
+- `GET /v1/ready` — readiness check
+- `GET /v1/metrics` — pipeline metrics
 
-### TypeScript modules
+Environment variables: `PORT`, `TENANT_ID`, `REQUIRE_AUTH`, `API_KEYS` (`key:tenant,...`), `ORCHESTRATOR_WEBHOOK_URL`, `USE_REDIS`, `REDIS_ADDR`, `USE_KAFKA`, `KAFKA_BROKERS`, `CMDB_URL`, `TOPOLOGY_URL`, `MAINTENANCE_URL`, `CHANGES_URL`, `CORS_ORIGIN`.
+
+### TypeScript orchestrator & service map
 
 ```bash
 cd ts
 npm install
 npm run build          # compile all TS
-npm test               # run orchestrator + glue tests
+npm test               # run orchestrator, glue, service-map, and server tests
+npm start              # start TS HTTP API (:8081)
 ```
 
-### End-to-end flow
+### React frontend
 
-1. Source adapters POST events to `/v1/events`
-2. The pipeline fingerprints, dedups, and correlates them into groups
-3. Groups with a root cause CI can trigger runbook remediation via the glue layer
-4. The orchestrator runs runbooks with RBAC, approval gates, and rollback
-5. The service map visualizes blast radius and health
+```bash
+cd ts/frontend
+npm install
+npm start              # start UI on :3000 (proxies /v1/* to :8080, connects to :8081)
+npm run build          # production build
+```
 
 ## License
 

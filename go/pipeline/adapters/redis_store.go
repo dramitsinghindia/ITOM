@@ -5,7 +5,8 @@ package adapters
 
 import (
 	"context"
-	"encoding/json"
+	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -24,20 +25,31 @@ type RedisStore struct {
 func NewRedisStore(addr, password string, db int, ttl time.Duration) *RedisStore {
 	return &RedisStore{
 		client: redis.NewClient(&redis.Options{
-			Addr:     addr,
-			Password: password,
-			DB:       db,
+			Addr:         addr,
+			Password:     password,
+			DB:           db,
+			DialTimeout:  3 * time.Second,
+			ReadTimeout:  2 * time.Second,
+			WriteTimeout: 2 * time.Second,
 		}),
 		ttl: ttl,
 	}
 }
 
-func key(tenantID, fingerprint string) string {
+func dedupRedisKey(tenantID, fingerprint string) string {
 	return "itom:alert:" + tenantID + "|" + fingerprint
 }
 
+func (r *RedisStore) Ping(ctx context.Context) error {
+	return r.client.Ping(ctx).Err()
+}
+
+func (r *RedisStore) Close() error {
+	return r.client.Close()
+}
+
 func (r *RedisStore) Get(ctx context.Context, tenantID, fingerprint string) (*pipeline.Alert, bool, error) {
-	val, err := r.client.HGetAll(ctx, key(tenantID, fingerprint)).Result()
+	val, err := r.client.HGetAll(ctx, dedupRedisKey(tenantID, fingerprint)).Result()
 	if err != nil {
 		return nil, false, err
 	}
@@ -51,51 +63,74 @@ func (r *RedisStore) Get(ctx context.Context, tenantID, fingerprint string) (*pi
 	return &a, true, nil
 }
 
-func (r *RedisStore) Put(ctx context.Context, a *Alert, _ time.Duration) error {
-	fields, err := alertToHash(a)
-	if err != nil {
-		return err
+func (r *RedisStore) Put(ctx context.Context, a *pipeline.Alert, ttl time.Duration) error {
+	effectiveTTL := ttl
+	if effectiveTTL <= 0 {
+		effectiveTTL = r.ttl
 	}
-	if err := r.client.HSet(ctx, key(a.TenantID, a.Fingerprint), fields).Err(); err != nil {
-		return err
+	fields := alertToHash(a)
+	k := dedupRedisKey(a.TenantID, a.Fingerprint)
+	pipe := r.client.TxPipeline()
+	pipe.HSet(ctx, k, fields)
+	if effectiveTTL > 0 {
+		pipe.Expire(ctx, k, effectiveTTL)
 	}
-	return r.client.Expire(ctx, key(a.TenantID, a.Fingerprint), r.ttl).Err()
+	_, err := pipe.Exec(ctx)
+	return err
 }
 
 func (r *RedisStore) Delete(ctx context.Context, tenantID, fingerprint string) error {
-	return r.client.Del(ctx, key(tenantID, fingerprint)).Err()
+	return r.client.Del(ctx, dedupRedisKey(tenantID, fingerprint)).Err()
 }
 
-// alertToHash converts a pipeline.Alert to flat string fields for Redis HMSET.
-func alertToHash(a *Alert) (map[string]interface{}, error) {
-	b, err := json.Marshal(a)
+func alertToHash(a *pipeline.Alert) map[string]interface{} {
+	return map[string]interface{}{
+		"alert_id":      a.AlertID,
+		"tenant_id":     a.TenantID,
+		"fingerprint":   a.Fingerprint,
+		"ci_id":         a.CIID,
+		"check_name":    a.CheckName,
+		"event_class":   a.EventClass,
+		"severity":      string(a.Severity),
+		"state":         string(a.State),
+		"first_seen_at": a.FirstSeen.UTC().Format(time.RFC3339Nano),
+		"last_seen_at":  a.LastSeen.UTC().Format(time.RFC3339Nano),
+		"event_count":   strconv.FormatInt(a.EventCount, 10),
+		"suppressed_by": a.SuppressedBy,
+		"summary":       a.Summary,
+	}
+}
+
+func hashToAlert(val map[string]string, a *pipeline.Alert) error {
+	count, err := strconv.ParseInt(val["event_count"], 10, 64)
 	if err != nil {
-		return nil, err
+		return fmt.Errorf("invalid event_count %q: %w", val["event_count"], err)
 	}
-	var m map[string]interface{}
-	if err := json.Unmarshal(b, &m); err != nil {
-		return nil, err
-	}
-	out := make(map[string]interface{}, len(m))
-	for k, v := range m {
-		out[k] = v
-	}
-	return out, nil
-}
-
-// hashToAlert converts Redis hash fields back into a pipeline.Alert.
-func hashToHash(val map[string]string) map[string]interface{} {
-	m := make(map[string]interface{}, len(val))
-	for k, v := range val {
-		m[k] = v
-	}
-	return m
-}
-
-func hashToAlert(val map[string]string, a *Alert) error {
-	b, err := json.Marshal(hashToHash(val))
+	firstSeen, err := time.Parse(time.RFC3339Nano, val["first_seen_at"])
 	if err != nil {
-		return err
+		return fmt.Errorf("invalid first_seen_at %q: %w", val["first_seen_at"], err)
 	}
-	return json.Unmarshal(b, a)
+	lastSeen, err := time.Parse(time.RFC3339Nano, val["last_seen_at"])
+	if err != nil {
+		return fmt.Errorf("invalid last_seen_at %q: %w", val["last_seen_at"], err)
+	}
+	*a = pipeline.Alert{
+		AlertID:      val["alert_id"],
+		TenantID:     val["tenant_id"],
+		Fingerprint:  val["fingerprint"],
+		CIID:         val["ci_id"],
+		CheckName:    val["check_name"],
+		EventClass:   val["event_class"],
+		Severity:     pipeline.Severity(val["severity"]),
+		State:        pipeline.AlertState(val["state"]),
+		FirstSeen:    firstSeen,
+		LastSeen:     lastSeen,
+		EventCount:   count,
+		SuppressedBy: val["suppressed_by"],
+		Summary:      val["summary"],
+	}
+	return nil
 }
+
+// compile-time interface check
+var _ pipeline.DedupStore = (*RedisStore)(nil)

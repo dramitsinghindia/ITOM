@@ -6,9 +6,9 @@ Prioritized roadmap to evolve the ITOM system into a resilient, observable, AI-a
 
 - [x] **Persistent `ITSMBridge` ticket mapping** — Back `group_id -> ticket_id` references via a pluggable `ITSMTicketStore` interface (with schema in `migrations/001_init.sql`) so restarts never create duplicate ITSM incidents.
 - [x] **Distributed trace propagation (`traceparent`)** — Propagate W3C `traceparent` headers on outbound `ITSMBridge` calls (and accept/pass through trace context) so ITOM↔ITSM workflows link in Tempo.
-- [ ] **Cross-repo E2E integration test** — Spin up ITOM + ITSM in CI to verify: *alert storm → correlation → ITSM incident → change window/freeze → runbook → auto-resolve*.
-- [ ] **Reproducible Docker dev targets / `devcontainer.json`** — Standardize Go, Node, Postgres, Redis, and Kafka tooling for local contributors.
-- [ ] **SLOs & error-budget alerts** — Add Prometheus burn-rate alerts for ingestion lag, correlation latency, and ITSM bridge errors.
+- [x] **Cross-repo E2E integration test** — Added `scripts/e2e-cross-repo.mjs` (supports both `--mock-smoke` contract verification and live URLs) covering: *alert storm → correlation → ITSM incident → change window/freeze → lift → auto-resolve*.
+- [x] **Reproducible Docker dev targets / `devcontainer.json`** — Added `.devcontainer/devcontainer.json` and `Makefile` targets (`test-docker`, `test-e2e`).
+- [x] **SLOs & error-budget alerts** — Added Prometheus multi-window burn-rate & SLO alerts in `deploy/observability/prometheus-alerts.yml`.
 
 ## Phase 2 — Medium Term (1–2 Months)
 

@@ -35,3 +35,62 @@ groups:
       severity: warning
     annotations:
       summary: "Over 10 runbooks waiting for SRE approval"
+
+- name: itom.slo_burn_rate
+  rules:
+  - alert: ITOMPipelineErrorBurnRateHigh
+    expr: |
+      (
+        sum(rate(itom_http_requests_total{status=~"5.."}[5m]))
+        /
+        clamp_min(sum(rate(itom_http_requests_total[5m])), 1)
+      ) > 0.02
+      and
+      (
+        sum(rate(itom_http_requests_total{status=~"5.."}[1h]))
+        /
+        clamp_min(sum(rate(itom_http_requests_total[1h])), 1)
+      ) > 0.01
+    for: 2m
+    labels:
+      severity: critical
+      slo: availability
+    annotations:
+      summary: "ITOM pipeline 5xx error budget burn rate critical"
+      description: "Multi-window 5m/1h 5xx ratio exceeded 99.9% SLO burn-rate budget."
+
+  - alert: ITOMPipelineLatencySLOBreach
+    expr: |
+      histogram_quantile(0.95, sum(rate(itom_http_request_duration_seconds_bucket[5m])) by (le)) > 0.5
+    for: 5m
+    labels:
+      severity: warning
+      slo: latency
+    annotations:
+      summary: "ITOM pipeline p95 latency exceeds 500ms SLO"
+      description: "Investigate ingestion bursts, correlation backlog, or downstream DB/ITSM latency."
+
+  - alert: ITOMWebhookErrorBurnRate
+    expr: |
+      (
+        sum(rate(itom_webhook_deliveries_total{status="failure"}[10m]))
+        /
+        clamp_min(sum(rate(itom_webhook_deliveries_total[10m])), 1)
+      ) > 0.05
+    for: 3m
+    labels:
+      severity: major
+      slo: correlation_delivery
+    annotations:
+      summary: "ITOM webhook failure ratio > 5% over 10m"
+      description: "Correlated incidents are not reliably reaching the orchestrator or ITSM bridge."
+
+  - alert: ITOMRateLimitSaturation
+    expr: sum(rate(itom_http_requests_total{status="429"}[5m])) > 5
+    for: 5m
+    labels:
+      severity: warning
+      slo: ingestion_capacity
+    annotations:
+      summary: "Sustained HTTP 429 rate-limiting on ITOM ingestion"
+      description: "Review RATE_LIMIT_RPS / RATE_LIMIT_BURST or noisy alert sources."

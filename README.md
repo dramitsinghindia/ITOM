@@ -3,6 +3,8 @@
 ITOM (IT Operations Management) system — alert pipeline, runbook orchestration, and service map.
 
 > **User Manual**: See [docs/USER_MANUAL.md](docs/USER_MANUAL.md) for the full operational guide, API walkthroughs, ITSM integration, configuration reference, and Docker test commands.
+>
+> **Roadmap**: See [docs/ROADMAP.md](docs/ROADMAP.md) for planned enterprise hardening and AI/NLP features.
 
 ## Architecture
 

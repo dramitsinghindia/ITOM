@@ -98,6 +98,84 @@ func TestITSMBridgeCreateAndResolve(t *testing.T) {
 	}
 }
 
+func TestITSMBridgePersistentStoreAndTracePropagation(t *testing.T) {
+	var createCalls int
+	var gotTraceparent string
+	var gotIdemKey string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/tickets":
+			createCalls++
+			gotTraceparent = r.Header.Get("traceparent")
+			gotIdemKey = r.Header.Get("Idempotency-Key")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"id":      "tick-persist-1",
+				"number":  "INC-000901",
+				"status":  "new",
+				"version": 1,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/tickets/tick-persist-1":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"id":      "tick-persist-1",
+				"number":  "INC-000901",
+				"status":  "in_progress",
+				"version": 2,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/tickets/tick-persist-1/transition":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"id":      "tick-persist-1",
+				"number":  "INC-000901",
+				"status":  "resolved",
+				"version": 3,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	sharedStore := NewMemoryITSMTicketStore()
+	bridge1 := NewITSMBridge(srv.URL, "", "", "static-jwt", 0.5, 2*time.Second)
+	bridge1.Store = sharedStore
+
+	grp := &pipeline.Group{
+		GroupID:   "g-persist-1",
+		TenantID:  "t1",
+		Status:    "open",
+		RootCause: &pipeline.RCACandidate{CIID: "db-orders", Score: 0.9},
+	}
+	tp := "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+	if err := bridge1.HandleGroup(WithTraceparent(context.Background(), tp), grp); err != nil {
+		t.Fatalf("bridge1 open err=%v", err)
+	}
+	if gotTraceparent != tp {
+		t.Fatalf("expected traceparent %q, got %q", tp, gotTraceparent)
+	}
+	if gotIdemKey != "itom-group-g-persist-1-open" {
+		t.Fatalf("unexpected Idempotency-Key %q", gotIdemKey)
+	}
+
+	// Simulate restart: new bridge instance sharing the same persistent store
+	bridge2 := NewITSMBridge(srv.URL, "", "", "static-jwt", 0.5, 2*time.Second)
+	bridge2.Store = sharedStore
+	if err := bridge2.HandleGroup(context.Background(), grp); err != nil {
+		t.Fatalf("bridge2 duplicate open err=%v", err)
+	}
+	if createCalls != 1 {
+		t.Fatalf("expected 1 create call across restart, got %d", createCalls)
+	}
+	grp.Status = "resolved"
+	if err := bridge2.HandleGroup(context.Background(), grp); err != nil {
+		t.Fatalf("bridge2 resolve err=%v", err)
+	}
+	ref, ok := bridge2.TicketForGroup("g-persist-1")
+	if !ok || ref.Status != "resolved" {
+		t.Fatalf("expected resolved ref after restart, got ok=%v ref=%+v", ok, ref)
+	}
+}
+
 func TestLokiLogCorrelator(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.Contains(r.URL.RawQuery, "db-orders") {

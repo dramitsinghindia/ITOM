@@ -120,6 +120,18 @@ CREATE TABLE IF NOT EXISTS distributed_leases (
     expires_at TIMESTAMPTZ NOT NULL
 );
 
+-- Persistent ITOM group_id -> ITSM ticket mappings (prevents duplicate tickets on restart)
+CREATE TABLE IF NOT EXISTS itsm_ticket_links (
+    group_id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    ticket_id TEXT NOT NULL,
+    ticket_number TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'new',
+    version INTEGER NOT NULL DEFAULT 1,
+    synced_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_itsm_links_tenant ON itsm_ticket_links(tenant_id, synced_at DESC);
+
 -- Tenant Row-Level Security (enforced when app.tenant_id is bound or role lacks BYPASSRLS)
 DO $$
 BEGIN
@@ -139,6 +151,7 @@ ALTER TABLE unbound_alerts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE rca_feedback ENABLE ROW LEVEL SECURITY;
 ALTER TABLE runbook_runs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE audit_log ENABLE ROW LEVEL SECURITY;
+ALTER TABLE itsm_ticket_links ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS tenant_iso_ci ON configuration_items;
 CREATE POLICY tenant_iso_ci ON configuration_items
@@ -170,4 +183,8 @@ CREATE POLICY tenant_iso_runs ON runbook_runs
 
 DROP POLICY IF EXISTS tenant_iso_audit ON audit_log;
 CREATE POLICY tenant_iso_audit ON audit_log
+  USING (NULLIF(current_setting('app.tenant_id', true), '') IS NULL OR tenant_id = current_setting('app.tenant_id', true));
+
+DROP POLICY IF EXISTS tenant_iso_itsm_links ON itsm_ticket_links;
+CREATE POLICY tenant_iso_itsm_links ON itsm_ticket_links
   USING (NULLIF(current_setting('app.tenant_id', true), '') IS NULL OR tenant_id = current_setting('app.tenant_id', true));

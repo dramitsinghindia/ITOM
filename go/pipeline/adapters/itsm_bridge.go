@@ -3,6 +3,8 @@ package adapters
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -12,6 +14,54 @@ import (
 
 	"itom/go/pipeline"
 )
+
+// ITSMTicketStore persists ITOM group_id -> ITSM ticket links across restarts.
+type ITSMTicketStore interface {
+	Get(ctx context.Context, groupID string) (ITSMTicketRef, bool, error)
+	Put(ctx context.Context, groupID, tenantID string, ref ITSMTicketRef) error
+}
+
+// MemoryITSMTicketStore is a thread-safe in-memory ITSMTicketStore.
+type MemoryITSMTicketStore struct {
+	mu      sync.RWMutex
+	tickets map[string]ITSMTicketRef
+}
+
+func NewMemoryITSMTicketStore() *MemoryITSMTicketStore {
+	return &MemoryITSMTicketStore{tickets: map[string]ITSMTicketRef{}}
+}
+
+func (m *MemoryITSMTicketStore) Get(_ context.Context, groupID string) (ITSMTicketRef, bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	ref, ok := m.tickets[groupID]
+	return ref, ok, nil
+}
+
+func (m *MemoryITSMTicketStore) Put(_ context.Context, groupID, _ string, ref ITSMTicketRef) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.tickets[groupID] = ref
+	return nil
+}
+
+type traceparentCtxKey struct{}
+
+// WithTraceparent attaches a W3C traceparent header value to ctx for outbound propagation.
+func WithTraceparent(ctx context.Context, traceparent string) context.Context {
+	return context.WithValue(ctx, traceparentCtxKey{}, strings.TrimSpace(traceparent))
+}
+
+func traceparentFromContext(ctx context.Context) string {
+	if tp, ok := ctx.Value(traceparentCtxKey{}).(string); ok && tp != "" {
+		return tp
+	}
+	var traceID [16]byte
+	var spanID [8]byte
+	_, _ = rand.Read(traceID[:])
+	_, _ = rand.Read(spanID[:])
+	return fmt.Sprintf("00-%s-%s-01", hex.EncodeToString(traceID[:]), hex.EncodeToString(spanID[:]))
+}
 
 // ITSMTicketRef captures the ITSM ticket created for an ITOM correlation group.
 type ITSMTicketRef struct {
@@ -32,10 +82,10 @@ type ITSMBridge struct {
 	Token    string
 	MinScore float64
 	Client   *http.Client
+	Store    ITSMTicketStore
 
-	mu      sync.Mutex
-	token   string
-	tickets map[string]ITSMTicketRef // group_id -> ticket ref
+	mu    sync.Mutex
+	token string
 }
 
 func NewITSMBridge(baseURL, email, password, staticToken string, minScore float64, timeout time.Duration) *ITSMBridge {
@@ -52,9 +102,21 @@ func NewITSMBridge(baseURL, email, password, staticToken string, minScore float6
 		Token:    strings.TrimSpace(staticToken),
 		MinScore: minScore,
 		Client:   &http.Client{Timeout: timeout},
+		Store:    NewMemoryITSMTicketStore(),
 		token:    strings.TrimSpace(staticToken),
-		tickets:  map[string]ITSMTicketRef{},
 	}
+}
+
+func (b *ITSMBridge) store() ITSMTicketStore {
+	if b.Store != nil {
+		return b.Store
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.Store == nil {
+		b.Store = NewMemoryITSMTicketStore()
+	}
+	return b.Store
 }
 
 // TicketForGroup returns the linked ITSM ticket reference if one was created.
@@ -62,9 +124,10 @@ func (b *ITSMBridge) TicketForGroup(groupID string) (ITSMTicketRef, bool) {
 	if b == nil {
 		return ITSMTicketRef{}, false
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	ref, ok := b.tickets[groupID]
+	ref, ok, err := b.store().Get(context.Background(), groupID)
+	if err != nil {
+		return ITSMTicketRef{}, false
+	}
 	return ref, ok
 }
 
@@ -75,9 +138,10 @@ func (b *ITSMBridge) HandleGroup(ctx context.Context, g *pipeline.Group) error {
 		return nil
 	}
 
-	b.mu.Lock()
-	existing, hasTicket := b.tickets[g.GroupID]
-	b.mu.Unlock()
+	existing, hasTicket, err := b.store().Get(ctx, g.GroupID)
+	if err != nil {
+		return fmt.Errorf("itsm ticket store get failed: %w", err)
+	}
 
 	if g.Status == "resolved" {
 		if !hasTicket || existing.Status == "resolved" {
@@ -111,6 +175,7 @@ func (b *ITSMBridge) authToken(ctx context.Context) (string, error) {
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("traceparent", traceparentFromContext(ctx))
 	resp, err := b.Client.Do(req)
 	if err != nil {
 		return "", err
@@ -139,7 +204,7 @@ func (b *ITSMBridge) authToken(ctx context.Context) (string, error) {
 	return tok, nil
 }
 
-func (b *ITSMBridge) doAuthedJSON(ctx context.Context, method, path string, body interface{}, dest interface{}) (int, error) {
+func (b *ITSMBridge) doAuthedJSON(ctx context.Context, method, path string, body interface{}, dest interface{}, idempotencyKey ...string) (int, error) {
 	tok, err := b.authToken(ctx)
 	if err != nil {
 		return 0, err
@@ -151,6 +216,7 @@ func (b *ITSMBridge) doAuthedJSON(ctx context.Context, method, path string, body
 			return 0, err
 		}
 	}
+	tp := traceparentFromContext(ctx)
 	for attempt := 0; attempt < 2; attempt++ {
 		var rdr *bytes.Reader
 		if raw != nil {
@@ -164,6 +230,10 @@ func (b *ITSMBridge) doAuthedJSON(ctx context.Context, method, path string, body
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("traceparent", tp)
+		if len(idempotencyKey) > 0 && idempotencyKey[0] != "" {
+			req.Header.Set("Idempotency-Key", idempotencyKey[0])
+		}
 		resp, err := b.Client.Do(req)
 		if err != nil {
 			return 0, err
@@ -223,7 +293,7 @@ func (b *ITSMBridge) createIncident(ctx context.Context, g *pipeline.Group) erro
 		Status  string `json:"status"`
 		Version int    `json:"version"`
 	}
-	status, err := b.doAuthedJSON(ctx, http.MethodPost, "/api/tickets", payload, &created)
+	status, err := b.doAuthedJSON(ctx, http.MethodPost, "/api/tickets", payload, &created, "itom-group-"+g.GroupID+"-open")
 	if err != nil {
 		return err
 	}
@@ -233,16 +303,13 @@ func (b *ITSMBridge) createIncident(ctx context.Context, g *pipeline.Group) erro
 	if created.Version <= 0 {
 		created.Version = 1
 	}
-	b.mu.Lock()
-	b.tickets[g.GroupID] = ITSMTicketRef{
+	return b.store().Put(ctx, g.GroupID, g.TenantID, ITSMTicketRef{
 		TicketID: created.ID,
 		Number:   created.Number,
 		Status:   created.Status,
 		Version:  created.Version,
 		SyncedAt: time.Now().UTC(),
-	}
-	b.mu.Unlock()
-	return nil
+	})
 }
 
 func (b *ITSMBridge) resolveIncident(ctx context.Context, g *pipeline.Group, ref ITSMTicketRef) error {
@@ -256,10 +323,7 @@ func (b *ITSMBridge) resolveIncident(ctx context.Context, g *pipeline.Group, ref
 		ref.Version = current.Version
 	}
 	if ref.Status == "resolved" || ref.Status == "closed" {
-		b.mu.Lock()
-		b.tickets[g.GroupID] = ref
-		b.mu.Unlock()
-		return nil
+		return b.store().Put(ctx, g.GroupID, g.TenantID, ref)
 	}
 	// If ticket is still 'new' or 'assigned', move through valid transition(s) or directly to 'resolved'
 	if ref.Status == "new" || ref.Status == "assigned" {
@@ -271,7 +335,7 @@ func (b *ITSMBridge) resolveIncident(ctx context.Context, g *pipeline.Group, ref
 			"to":      "in_progress",
 			"version": ref.Version,
 			"note":    "ITOM automated remediation & monitoring correlation tracking active.",
-		}, &tr)
+		}, &tr, "itom-group-"+g.GroupID+"-inprogress")
 		if err == nil && st >= 200 && st < 300 && tr.Version > 0 {
 			ref.Status = tr.Status
 			ref.Version = tr.Version
@@ -285,21 +349,18 @@ func (b *ITSMBridge) resolveIncident(ctx context.Context, g *pipeline.Group, ref
 		"to":      "resolved",
 		"version": ref.Version,
 		"note":    fmt.Sprintf("Auto-resolved by ITOM: correlation group %s cleared.", g.GroupID),
-	}, &resolved)
+	}, &resolved, "itom-group-"+g.GroupID+"-resolve")
 	if err != nil {
 		return err
 	}
 	if st < 200 || st >= 300 {
 		return fmt.Errorf("itsm resolve incident HTTP %d", st)
 	}
-	b.mu.Lock()
-	b.tickets[g.GroupID] = ITSMTicketRef{
+	return b.store().Put(ctx, g.GroupID, g.TenantID, ITSMTicketRef{
 		TicketID: ref.TicketID,
 		Number:   ref.Number,
 		Status:   "resolved",
 		Version:  resolved.Version,
 		SyncedAt: time.Now().UTC(),
-	}
-	b.mu.Unlock()
-	return nil
+	})
 }

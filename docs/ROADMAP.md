@@ -12,8 +12,8 @@ Prioritized roadmap to evolve the ITOM system into a resilient, observable, AI-a
 
 ## Phase 2 — Medium Term (1–2 Months)
 
-- [ ] **Log template mining & anomaly clustering** — Upgrade `LokiLogCorrelator` from regex matching to Drain3-style log template mining to surface novel error signatures and volume spikes.
-- [ ] **Seasonal & multivariate anomaly detection** — Extend `AnomalyDetector` beyond stationary Welford z-score with daily/weekly seasonal baselines (STL/MAD or EWMA) and multi-metric scoring.
+- [x] **Log template mining & anomaly clustering** — Added Drain-style variable-masking log template miner (`go/pipeline/adapters/log_miner.go`) to cluster Loki error excerpts into ranked templates with counts and impacted services.
+- [x] **Seasonal & multivariate anomaly detection** — Added hour-of-week (168-bucket) `SeasonalAnomalyDetector` (`go/pipeline/anomaly_seasonal.go`) to prevent false positives across diurnal/weekly traffic cycles.
 - [ ] **Grounded LLM Post-Incident Review (PIR) drafting** — Generate structured PIR drafts from correlated alerts, blast radius, recent changes, and Loki error excerpts, citing exact event/log IDs.
 - [ ] **Embedding-based dynamic correlation & RCA feedback loop** — Group semantically similar alerts lacking CMDB edges and re-weight RCA scoring from SRE `rca-feedback`.
 - [ ] **Runbook recommendation engine** — Rank historical runbooks by past resolution success rate and MTTR for a given root-cause CI and alert pattern.

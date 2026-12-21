@@ -6,7 +6,13 @@ package adapters
 import (
 	"bufio"
 	"context"
+	"crypto/hmac"
 	"crypto/md5"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -15,6 +21,8 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,12 +31,15 @@ import (
 )
 
 // PostgresGroupStore implements pipeline.GroupStore using the PostgreSQL v3
-// wire protocol over TCP with zero external driver dependencies.
+// wire protocol over TCP/TLS with SCRAM-SHA-256 and zero external driver deps.
 type PostgresGroupStore struct {
-	addr     string
-	user     string
-	password string
-	database string
+	addr        string
+	host        string
+	user        string
+	password    string
+	database    string
+	sslMode     string
+	sslRootCert string
 
 	mu   sync.Mutex
 	conn net.Conn
@@ -90,7 +101,22 @@ func NewPostgresGroupStore(dsn string) (*PostgresGroupStore, error) {
 	if !strings.Contains(addr, ":") {
 		addr += ":5432"
 	}
-	pg := &PostgresGroupStore{addr: addr, user: user, password: pass, database: db}
+	host := u.Hostname()
+	q := u.Query()
+	sslMode := strings.ToLower(strings.TrimSpace(q.Get("sslmode")))
+	if sslMode == "" {
+		sslMode = "prefer"
+	}
+	sslRootCert := strings.TrimSpace(q.Get("sslrootcert"))
+	pg := &PostgresGroupStore{
+		addr:        addr,
+		host:        host,
+		user:        user,
+		password:    pass,
+		database:    db,
+		sslMode:     sslMode,
+		sslRootCert: sslRootCert,
+	}
 	if err := pg.Migrate(context.Background()); err != nil {
 		return nil, err
 	}
@@ -105,6 +131,14 @@ func (p *PostgresGroupStore) connectLocked() error {
 	if err != nil {
 		return err
 	}
+	if p.sslMode != "disable" {
+		tlsConn, err := pgNegotiateTLS(conn, p.host, p.sslMode, p.sslRootCert)
+		if err != nil {
+			_ = conn.Close()
+			return err
+		}
+		conn = tlsConn
+	}
 	r := bufio.NewReader(conn)
 	if err := pgStartup(conn, r, p.user, p.password, p.database); err != nil {
 		_ = conn.Close()
@@ -113,6 +147,12 @@ func (p *PostgresGroupStore) connectLocked() error {
 	p.conn = conn
 	p.r = r
 	return nil
+}
+
+// SetTenant binds app.tenant_id on the connection for Postgres Row-Level Security.
+func (p *PostgresGroupStore) SetTenant(ctx context.Context, tenantID string) error {
+	_, err := p.query(ctx, fmt.Sprintf("SELECT set_config('app.tenant_id', %s, false);", pgHexText(tenantID)))
+	return err
 }
 
 func (p *PostgresGroupStore) resetLocked() {
@@ -400,6 +440,69 @@ func scanStoredGroup(row []string) (*pipeline.StoredGroup, error) {
 
 // ---- Minimal PostgreSQL v3 Wire Protocol Implementation ----
 
+func pgNegotiateTLS(conn net.Conn, host, sslMode, rootCertPath string) (net.Conn, error) {
+	// SSLRequest packet: int32 len=8, int32 code=80877103
+	var sslReq [8]byte
+	binary.BigEndian.PutUint32(sslReq[:4], 8)
+	binary.BigEndian.PutUint32(sslReq[4:8], 80877103)
+	if _, err := conn.Write(sslReq[:]); err != nil {
+		return nil, err
+	}
+	var resp [1]byte
+	if _, err := io.ReadFull(conn, resp[:]); err != nil {
+		return nil, err
+	}
+	if resp[0] == 'N' {
+		if sslMode == "require" || sslMode == "verify-ca" || sslMode == "verify-full" {
+			return nil, fmt.Errorf("postgres server rejected SSL (sslmode=%s)", sslMode)
+		}
+		return conn, nil
+	}
+	if resp[0] != 'S' {
+		return nil, fmt.Errorf("unexpected SSL negotiation byte: %q", resp[0])
+	}
+	cfg := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		ServerName: host,
+	}
+	if sslMode == "require" {
+		cfg.InsecureSkipVerify = true
+	} else {
+		cfg.InsecureSkipVerify = false
+		if rootCertPath != "" {
+			pem, err := os.ReadFile(rootCertPath)
+			if err != nil {
+				return nil, fmt.Errorf("read sslrootcert: %w", err)
+			}
+			pool := x509.NewCertPool()
+			if !pool.AppendCertsFromPEM(pem) {
+				return nil, errors.New("invalid sslrootcert PEM")
+			}
+			cfg.RootCAs = pool
+		}
+		if sslMode == "verify-ca" {
+			// Verify CA chain without strict hostname mismatch failure.
+			cfg.InsecureSkipVerify = true
+			cfg.VerifyConnection = func(cs tls.ConnectionState) error {
+				opts := x509.VerifyOptions{
+					Roots:         cfg.RootCAs,
+					Intermediates: x509.NewCertPool(),
+				}
+				for _, cert := range cs.PeerCertificates[1:] {
+					opts.Intermediates.AddCert(cert)
+				}
+				_, err := cs.PeerCertificates[0].Verify(opts)
+				return err
+			}
+		}
+	}
+	tlsConn := tls.Client(conn, cfg)
+	if err := tlsConn.Handshake(); err != nil {
+		return nil, fmt.Errorf("postgres TLS handshake: %w", err)
+	}
+	return tlsConn, nil
+}
+
 func pgStartup(w io.Writer, r *bufio.Reader, user, password, database string) error {
 	var body []byte
 	ver := make([]byte, 4)
@@ -415,6 +518,7 @@ func pgStartup(w io.Writer, r *bufio.Reader, user, password, database string) er
 		return err
 	}
 
+	var scram *scramClient
 	for {
 		msgType, payload, err := pgReadMsg(r)
 		if err != nil {
@@ -434,8 +538,35 @@ func pgStartup(w io.Writer, r *bufio.Reader, user, password, database string) er
 				if err := pgWritePassword(w, pgMD5(user, password, salt)); err != nil {
 					return err
 				}
+			case 10: // AuthenticationSASL (SCRAM-SHA-256)
+				mechs := string(payload[4:])
+				if !strings.Contains(mechs, "SCRAM-SHA-256") {
+					return fmt.Errorf("unsupported SASL mechanisms: %q", mechs)
+				}
+				scram = newScramClient(user, password)
+				initMsg := scram.clientFirst()
+				if err := pgWriteSASLInitial(w, "SCRAM-SHA-256", initMsg); err != nil {
+					return err
+				}
+			case 11: // AuthenticationSASLContinue
+				if scram == nil {
+					return errors.New("unexpected SASL continue")
+				}
+				finalMsg, err := scram.handleServerFirst(string(payload[4:]))
+				if err != nil {
+					return err
+				}
+				if err := pgWritePassword(w, finalMsg); err != nil {
+					return err
+				}
+			case 12: // AuthenticationSASLFinal
+				if scram != nil {
+					if err := scram.verifyServerFinal(string(payload[4:])); err != nil {
+						return err
+					}
+				}
 			default:
-				return fmt.Errorf("unsupported postgres auth method %d (configure md5 or trust)", authCode)
+				return fmt.Errorf("unsupported postgres auth method %d", authCode)
 			}
 		case 'E':
 			return errors.New(pgParseError(payload))
@@ -443,6 +574,122 @@ func pgStartup(w io.Writer, r *bufio.Reader, user, password, database string) er
 			return nil
 		}
 	}
+}
+
+func pgWriteSASLInitial(w io.Writer, mech, initial string) error {
+	mechBytes := append([]byte(mech), 0)
+	initBytes := []byte(initial)
+	total := 4 + len(mechBytes) + 4 + len(initBytes)
+	pkt := make([]byte, 1+total)
+	pkt[0] = 'p'
+	binary.BigEndian.PutUint32(pkt[1:5], uint32(total))
+	pos := 5
+	copy(pkt[pos:], mechBytes)
+	pos += len(mechBytes)
+	binary.BigEndian.PutUint32(pkt[pos:pos+4], uint32(len(initBytes)))
+	pos += 4
+	copy(pkt[pos:], initBytes)
+	_, err := w.Write(pkt)
+	return err
+}
+
+type scramClient struct {
+	user           string
+	password       string
+	clientNonce    string
+	clientFirstBar string
+	serverSig      []byte
+}
+
+func newScramClient(user, password string) *scramClient {
+	var raw [18]byte
+	_, _ = rand.Read(raw[:])
+	nonce := base64.StdEncoding.EncodeToString(raw[:])
+	return &scramClient{
+		user:        user,
+		password:    password,
+		clientNonce: nonce,
+	}
+}
+
+func (s *scramClient) clientFirst() string {
+	escUser := strings.ReplaceAll(strings.ReplaceAll(s.user, "=", "=3D"), ",", "=2C")
+	s.clientFirstBar = "n=" + escUser + ",r=" + s.clientNonce
+	return "n,," + s.clientFirstBar
+}
+
+func (s *scramClient) handleServerFirst(serverFirst string) (string, error) {
+	parts := strings.Split(serverFirst, ",")
+	kv := map[string]string{}
+	for _, p := range parts {
+		if idx := strings.IndexByte(p, '='); idx > 0 {
+			kv[p[:idx]] = p[idx+1:]
+		}
+	}
+	nonce := kv["r"]
+	saltB64 := kv["s"]
+	iterStr := kv["i"]
+	if !strings.HasPrefix(nonce, s.clientNonce) {
+		return "", errors.New("scram server nonce mismatch")
+	}
+	salt, err := base64.StdEncoding.DecodeString(saltB64)
+	if err != nil {
+		return "", fmt.Errorf("scram salt decode: %w", err)
+	}
+	iter, err := strconv.Atoi(iterStr)
+	if err != nil || iter < 1 {
+		return "", errors.New("scram invalid iteration count")
+	}
+	salted := pbkdf2SHA256([]byte(s.password), salt, iter, 32)
+	clientKey := hmacSHA256(salted, []byte("Client Key"))
+	storedKey := sha256.Sum256(clientKey)
+	serverKey := hmacSHA256(salted, []byte("Server Key"))
+
+	withoutProof := "c=biws,r=" + nonce
+	authMsg := s.clientFirstBar + "," + serverFirst + "," + withoutProof
+	clientSig := hmacSHA256(storedKey[:], []byte(authMsg))
+	clientProof := make([]byte, len(clientKey))
+	for i := range clientKey {
+		clientProof[i] = clientKey[i] ^ clientSig[i]
+	}
+	s.serverSig = hmacSHA256(serverKey, []byte(authMsg))
+	return withoutProof + ",p=" + base64.StdEncoding.EncodeToString(clientProof), nil
+}
+
+func (s *scramClient) verifyServerFinal(serverFinal string) error {
+	if !strings.HasPrefix(serverFinal, "v=") {
+		return errors.New("scram invalid server final")
+	}
+	got, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(serverFinal, "v="))
+	if err != nil || !hmac.Equal(got, s.serverSig) {
+		return errors.New("scram server signature mismatch")
+	}
+	return nil
+}
+
+func hmacSHA256(key, data []byte) []byte {
+	m := hmac.New(sha256.New, key)
+	m.Write(data)
+	return m.Sum(nil)
+}
+
+func pbkdf2SHA256(password, salt []byte, iter, keyLen int) []byte {
+	numBlocks := (keyLen + 31) / 32
+	out := make([]byte, 0, numBlocks*32)
+	var block [4]byte
+	for b := 1; b <= numBlocks; b++ {
+		binary.BigEndian.PutUint32(block[:], uint32(b))
+		u := hmacSHA256(password, append(append([]byte{}, salt...), block[:]...))
+		t := append([]byte{}, u...)
+		for i := 2; i <= iter; i++ {
+			u = hmacSHA256(password, u)
+			for j := range t {
+				t[j] ^= u[j]
+			}
+		}
+		out = append(out, t...)
+	}
+	return out[:keyLen]
 }
 
 func pgMD5(user, password string, salt []byte) string {

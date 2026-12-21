@@ -2,6 +2,8 @@
 
 ITOM (IT Operations Management) system — alert pipeline, runbook orchestration, and service map.
 
+> **User Manual**: See [docs/USER_MANUAL.md](docs/USER_MANUAL.md) for the full operational guide, API walkthroughs, ITSM integration, configuration reference, and Docker test commands.
+
 ## Architecture
 
 ```
@@ -141,8 +143,8 @@ curl -X POST http://localhost:8081/v1/runs \
   - **PostgreSQL Persistence**: Set `POSTGRES_DSN=postgres://itom:itom@postgres:5432/itom` on both services (wired automatically in `docker-compose.yml`, schema in `migrations/001_init.sql`) using built-in PG v3 wire clients.
   - Go pipeline supports PostgreSQL, disk snapshots (`DATA_SNAPSHOT_PATH`), Redis (`USE_REDIS=true`), Kafka consumer group workers with DLQ (`USE_KAFKA=true`, `KAFKA_CONSUMER_ENABLED=true`), per-tenant token-bucket rate limiting (`RATE_LIMIT_RPS`, `RATE_LIMIT_BURST`), PII/secret redaction, circuit breakers, flapping detection, stale-group expiration, CMDB/topology sync (`CMDB_SYNC_URL`), and SRE RCA feedback.
   - TypeScript orchestrator supports PostgreSQL (`POSTGRES_DSN`), durable JSONL/snapshot storage (`DATA_DIR`) with crash-safe resumption of `pending_approval` workflows across restarts, SHA-256 hash-chained audit logs (`GET /v1/audit/verify`, `AUDIT_SINK_URL`), Ed25519 or HMAC runbook signatures, native Kubernetes collector (`KUBE_API_URL`/`KUBE_TOKEN` or in-cluster SA), ITSM/ChatOps adapters (`SERVICENOW_URL`, `SLACK_WEBHOOK_URL`, `PAGERDUTY_ROUTING_KEY`), and SSRF-guarded `http.webhook`.
-- **Authentication & RBAC**: Enable fail-closed API key, HS256 JWT, and RS256 OIDC JWKS (`OIDC_JWKS_URL` / `OIDC_JWKS_JSON`) authentication (`REQUIRE_AUTH=true`). With JWT auth on the orchestrator, requester principals and roles are derived strictly from verified JWT claims.
-- **Observability & Load Benchmarking**: Prometheus `/metrics`, OTLP/HTTP trace export (`OTEL_EXPORTER_OTLP_ENDPOINT`), Grafana dashboard + Prometheus alert rules (`deploy/observability/`), SSE `/v1/stream`, and concurrent load benchmark (`node scripts/load-test.mjs`).
+- **Authentication, Key Rotation & Governance**: Enable fail-closed API key, HS256 JWT (with `kid` rotation via `JWT_SECRETS_JSON`), and RS256 OIDC JWKS (`OIDC_JWKS_URL` / `OIDC_JWKS_JSON`) authentication (`REQUIRE_AUTH=true`). Weak/default secrets are rejected at startup when auth is enabled. Granular RBAC scopes (`topology:write`, `maintenance:write`, `freeze:write`, `audit:read`, `runbooks:write`, `rca:feedback`) and optional two-person 4-eyes approval (`TWO_PERSON_CRITICAL_PROD=true`) govern critical production operations, alongside Postgres TLS (`sslmode`) / SCRAM-SHA-256 auth and Row-Level Security (`migrations/001_init.sql`).
+- **Bi-directional ITSM Bridge, AIOps & Unified Observability**: Auto-creates and auto-resolves ITSM incidents (`ITSM_URL`), performs rolling Welford z-score anomaly scoring, correlates Loki error bursts (`LOKI_URL`) into Post-Incident Reviews (`GET /v1/groups/:id/pir`), verifies Prometheus SLOs (`slo.verify`, `PROMETHEUS_URL`), coordinates multi-replica runs via Postgres leases, exports OTLP/HTTP traces, and enforces Nginx CSP + distroless runtime + Trivy/Syft/Cosign CI checks.
 
 ## Local Development & Testing
 

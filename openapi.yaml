@@ -140,6 +140,20 @@ paths:
                 $ref: '#/components/schemas/Group'
         '404':
           description: Group not found
+  /v1/groups/{groupId}/pir:
+    get:
+      summary: Generate Post-Incident Review (PIR) summary with linked ITSM ticket and Loki logs
+      parameters:
+        - name: groupId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Post-Incident Review report
+        '404':
+          description: Group not found
   /v1/health:
     get:
       summary: Liveness health check

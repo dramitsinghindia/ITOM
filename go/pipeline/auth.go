@@ -27,9 +27,44 @@ type JWTClaims struct {
 	TenantID string   `json:"tenant_id"`
 	Tid      string   `json:"tid"`
 	Roles    []string `json:"roles"`
+	Scopes   []string `json:"scopes"`
+	Scope    string   `json:"scope"`
 	Exp      int64    `json:"exp"`
 	Nbf      int64    `json:"nbf"`
 	Iss      string   `json:"iss"`
+}
+
+// ResolvedIdentity carries the verified tenant, subject, and RBAC/ABAC claims.
+type ResolvedIdentity struct {
+	TenantID string
+	Subject  string
+	Roles    []string
+	Scopes   []string
+	ViaJWT   bool
+}
+
+// IsWeakSecret reports whether a signing or JWT secret is a well-known dev
+// placeholder or shorter than 16 bytes (unsafe when REQUIRE_AUTH=true).
+func IsWeakSecret(secret string) bool {
+	s := strings.TrimSpace(secret)
+	if len(s) < 16 {
+		return true
+	}
+	lower := strings.ToLower(s)
+	for _, weak := range []string{
+		"dev-secret",
+		"dev-secret-change-in-production",
+		"itom-dev-signing-secret",
+		"changeme",
+		"secret",
+		"password",
+		"test-secret",
+	} {
+		if lower == weak {
+			return true
+		}
+	}
+	return false
 }
 
 // JWK represents an RSA JSON Web Key from an OIDC JWKS endpoint.
@@ -156,15 +191,15 @@ func parseRSAPublicJWK(nB64, eB64 string) (*rsa.PublicKey, error) {
 
 // VerifyHS256JWT verifies a compact HS256 JWT and returns its claims.
 func VerifyHS256JWT(token string, secret []byte, now time.Time) (*JWTClaims, error) {
-	return verifyJWT(token, secret, nil, now)
+	return verifyJWT(token, secret, nil, nil, now)
 }
 
 // VerifyRS256JWT verifies a compact RS256 JWT against a JWKSProvider.
 func VerifyRS256JWT(token string, jwks *JWKSProvider, now time.Time) (*JWTClaims, error) {
-	return verifyJWT(token, nil, jwks, now)
+	return verifyJWT(token, nil, nil, jwks, now)
 }
 
-func verifyJWT(token string, hmacSecret []byte, jwks *JWKSProvider, now time.Time) (*JWTClaims, error) {
+func verifyJWT(token string, hmacSecret []byte, hmacByKid map[string][]byte, jwks *JWKSProvider, now time.Time) (*JWTClaims, error) {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
 		return nil, errors.New("malformed jwt")
@@ -189,10 +224,21 @@ func verifyJWT(token string, hmacSecret []byte, jwks *JWKSProvider, now time.Tim
 
 	switch hdr.Alg {
 	case "HS256":
-		if len(hmacSecret) == 0 {
+		key := hmacSecret
+		if hdr.Kid != "" && len(hmacByKid) > 0 {
+			if k, ok := hmacByKid[hdr.Kid]; ok {
+				key = k
+			} else if len(hmacSecret) == 0 {
+				return nil, errors.New("hs256 key id not found")
+			}
+		} else if len(key) == 0 && len(hmacByKid) > 0 {
+			// Try default/unnamed entry if present
+			key = hmacByKid[""]
+		}
+		if len(key) == 0 {
 			return nil, errors.New("hs256 not configured")
 		}
-		mac := hmac.New(sha256.New, hmacSecret)
+		mac := hmac.New(sha256.New, key)
 		mac.Write([]byte(signingInput))
 		if !hmac.Equal(mac.Sum(nil), gotSig) {
 			return nil, errors.New("invalid jwt signature")
@@ -234,49 +280,99 @@ func verifyJWT(token string, hmacSecret []byte, jwks *JWKSProvider, now time.Tim
 	if claims.TenantID == "" {
 		return nil, errors.New("jwt missing tenant_id claim")
 	}
+	if len(claims.Scopes) == 0 && strings.TrimSpace(claims.Scope) != "" {
+		claims.Scopes = strings.Fields(claims.Scope)
+	}
 	return &claims, nil
 }
 
-// EnterpriseTenantResolver supports RS256 OIDC JWKS, HS256 JWTs, API keys, and
-// optional dev fallback when RequireAuth is false.
+// EnterpriseTenantResolver supports RS256 OIDC JWKS, HS256 JWTs (with optional kid
+// rotation), API keys, and dev fallback when RequireAuth is false.
 type EnterpriseTenantResolver struct {
-	JWTSecret     []byte
-	JWKS          *JWKSProvider
-	APIKeys       map[string]string
-	RequireAuth   bool
-	DefaultTenant string
-	Now           func() time.Time
+	JWTSecret       []byte
+	JWTSecretsByKid map[string][]byte
+	JWKS            *JWKSProvider
+	APIKeys         map[string]string
+	RequireAuth     bool
+	DefaultTenant   string
+	Now             func() time.Time
 }
 
 func (e EnterpriseTenantResolver) Resolve(r *http.Request) (string, error) {
+	id, err := e.ResolveIdentity(r)
+	if err != nil {
+		return "", err
+	}
+	return id.TenantID, nil
+}
+
+// ResolveIdentity authenticates the request and returns tenant + RBAC/ABAC claims.
+func (e EnterpriseTenantResolver) ResolveIdentity(r *http.Request) (ResolvedIdentity, error) {
 	nowFn := e.Now
 	if nowFn == nil {
 		nowFn = time.Now
 	}
 	auth := strings.TrimSpace(r.Header.Get("Authorization"))
-	if (len(e.JWTSecret) > 0 || e.JWKS != nil) && len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+	if (len(e.JWTSecret) > 0 || len(e.JWTSecretsByKid) > 0 || e.JWKS != nil) && len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
 		tok := strings.TrimSpace(auth[7:])
 		if strings.Count(tok, ".") == 2 {
-			claims, err := verifyJWT(tok, e.JWTSecret, e.JWKS, nowFn())
+			claims, err := verifyJWT(tok, e.JWTSecret, e.JWTSecretsByKid, e.JWKS, nowFn())
 			if err != nil {
-				return "", err
+				return ResolvedIdentity{}, err
 			}
-			return claims.TenantID, nil
+			return ResolvedIdentity{
+				TenantID: claims.TenantID,
+				Subject:  claims.Sub,
+				Roles:    claims.Roles,
+				Scopes:   claims.Scopes,
+				ViaJWT:   true,
+			}, nil
 		}
 	}
 	if len(e.APIKeys) > 0 || e.RequireAuth {
-		return APIKeyTenant{Keys: e.APIKeys}.Resolve(r)
+		t, err := APIKeyTenant{Keys: e.APIKeys}.Resolve(r)
+		if err != nil {
+			return ResolvedIdentity{}, err
+		}
+		return ResolvedIdentity{TenantID: t, Subject: "api-key"}, nil
 	}
 	if t := strings.TrimSpace(r.Header.Get("X-Tenant-ID")); t != "" {
-		return t, nil
+		return ResolvedIdentity{TenantID: t, Subject: "dev"}, nil
 	}
 	if t := strings.TrimSpace(r.URL.Query().Get("tenant_id")); t != "" && r.Method == http.MethodGet {
-		return t, nil
+		return ResolvedIdentity{TenantID: t, Subject: "dev"}, nil
 	}
 	if e.DefaultTenant != "" {
-		return e.DefaultTenant, nil
+		return ResolvedIdentity{TenantID: e.DefaultTenant, Subject: "dev"}, nil
 	}
-	return "", errors.New("missing tenant identity")
+	return ResolvedIdentity{}, errors.New("missing tenant identity")
+}
+
+// HasPermission validates granular scopes/roles on JWT-authenticated requests.
+// Admin roles (admin, tenant_admin, sre_lead, change_manager) or wildcard
+// scopes (itom:*, *) satisfy all permissions; non-JWT API-key / dev requests
+// remain permitted unless scoped explicitly via JWT claims.
+func HasPermission(id ResolvedIdentity, perm string) bool {
+	if !id.ViaJWT {
+		return true
+	}
+	for _, r := range id.Roles {
+		switch strings.ToLower(strings.TrimSpace(r)) {
+		case "admin", "tenant_admin", "sre_lead", "itom_admin":
+			return true
+		case "operator", "tier2_specialist", "change_manager":
+			if perm != "audit:admin" {
+				return true
+			}
+		}
+	}
+	for _, s := range id.Scopes {
+		sc := strings.TrimSpace(s)
+		if sc == "*" || sc == "itom:*" || sc == perm {
+			return true
+		}
+	}
+	return false
 }
 
 var _ TenantResolver = EnterpriseTenantResolver{}

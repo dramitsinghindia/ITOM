@@ -12,7 +12,8 @@
     "test:glue": "ts-node glue/pipeline-orchestrator-glue.test.ts",
     "test:service-map": "ts-node service-map/service-map.test.ts",
     "test:server": "ts-node server.test.ts",
-    "test": "npm run test:orchestrator && npm run test:durable && npm run test:glue && npm run test:service-map && npm run test:server"
+    "test:hardening": "ts-node orchestrator/enterprise-hardening.test.ts",
+    "test": "npm run test:orchestrator && npm run test:durable && npm run test:glue && npm run test:service-map && npm run test:server && npm run test:hardening"
   },
   "devDependencies": {
     "typescript": "^5.4.0",

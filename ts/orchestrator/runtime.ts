@@ -109,10 +109,12 @@ export class InMemoryRuntime implements Runtime {
       'k8s.rollout_restart',
       'k8s.rollout_undo',
       'alert.wait_clear',
+      'slo.verify',
       'service.drain',
       'service.undrain',
       'cache.flush',
       'db.failover_verify',
+      'catalog.fulfill',
       'http.webhook',
     ]);
     this.signatureValid = opts.signatureValid ?? true;

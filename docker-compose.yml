@@ -15,6 +15,15 @@ services:
       - RATE_LIMIT_BURST=200
       - DATA_SNAPSHOT_PATH=/app/data/pipeline-state.json
       - ORCHESTRATOR_WEBHOOK_URL=http://itom-orchestrator:8081/v1/glue/process-group
+      - ITSM_URL=${ITSM_URL:-}
+      - ITSM_EMAIL=${ITSM_EMAIL:-admin@acme.com}
+      - ITSM_PASSWORD=${ITSM_PASSWORD:-demo12345}
+      - ITSM_TOKEN=${ITSM_TOKEN:-}
+      - CHANGES_URL=${CHANGES_URL:-}
+      - CHANGES_TOKEN=${CHANGES_TOKEN:-}
+      - LOKI_URL=${LOKI_URL:-}
+      - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      - METRICS_TOKEN=${METRICS_TOKEN:-}
     volumes:
       - itom-pipeline-data:/app/data
     depends_on:
@@ -28,7 +37,7 @@ services:
         condition: service_started
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:8080/v1/ready"]
+      test: ["CMD", "/bin/itom-pipeline", "-healthcheck"]
       interval: 10s
       timeout: 3s
       retries: 3
@@ -45,6 +54,10 @@ services:
       - POSTGRES_DSN=postgres://itom:itom@postgres:5432/itom
       - PIPELINE_URL=http://itom-pipeline:8080
       - DATA_DIR=/app/data
+      - PROMETHEUS_URL=${PROMETHEUS_URL:-}
+      - TWO_PERSON_CRITICAL_PROD=${TWO_PERSON_CRITICAL_PROD:-false}
+      - METRICS_TOKEN=${METRICS_TOKEN:-}
+      - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-}
     volumes:
       - itom-orchestrator-data:/app/data
     depends_on:

@@ -5,11 +5,12 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     go mod download || go mod download || go mod download
 COPY go ./go
 RUN --mount=type=cache,target=/go/pkg/mod \
-    CGO_ENABLED=0 go build -o /bin/itom-pipeline ./go/cmd/pipeline
+    CGO_ENABLED=0 go build -ldflags="-s -w" -trimpath -o /bin/itom-pipeline ./go/cmd/pipeline && \
+    mkdir -p /app/data
 
-FROM alpine:3.20
-RUN apk --no-cache add ca-certificates && adduser -D -u 10001 itom && mkdir -p /app/data && chown -R itom:itom /app/data
-USER itom
+FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=builder /bin/itom-pipeline /bin/itom-pipeline
+COPY --from=builder --chown=65532:65532 /app/data /app/data
+USER nonroot:nonroot
 EXPOSE 8080
 ENTRYPOINT ["/bin/itom-pipeline"]

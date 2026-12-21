@@ -75,3 +75,47 @@ jobs:
       run: docker compose build
     - name: Validate Kubernetes Manifests
       run: kubectl kustomize k8s/overlays/staging > /dev/null
+
+  security-sbom-and-scan:
+    runs-on: ubuntu-latest
+    needs: [go-test, ts-test, k8s-and-docker-verify]
+    permissions:
+      contents: read
+      security-events: write
+      id-token: write
+    steps:
+    - uses: actions/checkout@v4
+    - name: Build Images for Scanning
+      run: |
+        docker build -f go/pipeline/Dockerfile -t itom-pipeline:ci .
+        docker build -f ts/Dockerfile -t itom-orchestrator:ci .
+        docker build -f ts/frontend/Dockerfile -t itom-frontend:ci .
+    - name: Run Trivy Vulnerability Scanner
+      uses: aquasecurity/trivy-action@0.28.0
+      with:
+        image-ref: itom-pipeline:ci
+        format: table
+        exit-code: '1'
+        ignore-unfixed: true
+        severity: CRITICAL,HIGH
+    - name: Run Trivy Vulnerability Scanner (Orchestrator)
+      uses: aquasecurity/trivy-action@0.28.0
+      with:
+        image-ref: itom-orchestrator:ci
+        format: table
+        exit-code: '1'
+        ignore-unfixed: true
+        severity: CRITICAL,HIGH
+    - name: Generate SPDX SBOM with Syft
+      uses: anchore/sbom-action@v0
+      with:
+        image: itom-pipeline:ci
+        format: spdx-json
+        output-file: itom-pipeline.sbom.spdx.json
+    - name: Upload SBOM Artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: itom-sbom
+        path: itom-pipeline.sbom.spdx.json
+    - name: Install Cosign (for signed release provenance)
+      uses: sigstore/cosign-installer@v3

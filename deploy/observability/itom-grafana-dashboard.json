@@ -71,6 +71,21 @@
         { "expr": "sum by (path) (itom_http_requests_total)", "legendFormat": "pipeline {{path}}" }
       ],
       "gridPos": { "x": 12, "y": 4, "w": 12, "h": 7 }
+    },
+    {
+      "id": 9,
+      "type": "logs",
+      "title": "Unified ITOM & ITSM Structured Logs (Loki)",
+      "datasource": { "type": "loki", "uid": "loki" },
+      "targets": [
+        { "expr": "{job=\"docker-itom-itsm\"}", "refId": "A" }
+      ],
+      "options": {
+        "showTime": true,
+        "wrapLogMessage": true,
+        "enableLogDetails": true
+      },
+      "gridPos": { "x": 0, "y": 11, "w": 24, "h": 8 }
     }
   ]
 }

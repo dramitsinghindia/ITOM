@@ -54,6 +54,7 @@ export class OrchestratorAPI {
   private pgStore?: PostgresOrchestratorStore;
   private shuttingDown = false;
   private serviceGraphsProvider?: () => TopologyGraph[];
+  private readonly replicaId = `orch-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
   public readonly runtime: InMemoryRuntime;
 
   constructor(opts: OrchestratorAPIOptions = { asyncApprovals: true, useWallClock: true }) {
@@ -257,6 +258,12 @@ export class OrchestratorAPI {
       rb.approval.requiredForRisk.includes(rb.risk) ||
       rb.approval.requiredForEnvironments.includes(req.targetCi.environment);
 
+    if (this.pgStore) {
+      const acquired = await this.pgStore.tryAcquireLease(`run:${req.runId}`, this.replicaId, 60_000).catch(() => true);
+      if (!acquired) {
+        throw new Error(`run '${req.runId}' lease held by another orchestrator replica`);
+      }
+    }
     const deadlineMs = needsApproval ? this.runtime.now() + rb.approval.timeoutMs : undefined;
     const record: RunRecord = {
       request: authoritativeReq,
@@ -286,6 +293,9 @@ export class OrchestratorAPI {
       }
       this.persistSnapshot();
       flushNewAuditToPg();
+      if (this.pgStore) {
+        this.pgStore.releaseLease(`run:${req.runId}`, this.replicaId).catch(() => {});
+      }
       this.emitEvent(req.tenantId, 'run.updated', this.toStatusView(record));
       return result;
     });
@@ -335,6 +345,10 @@ export class OrchestratorAPI {
     const rec = this.runs.get(runId);
     if (!rec) return false;
     if (tenantId && rec.request.tenantId !== tenantId) return false;
+    if (this.pgStore) {
+      const okLease = await this.pgStore.tryAcquireLease(`decide:${runId}:${decision.approverId}`, this.replicaId, 15_000).catch(() => true);
+      if (!okLease) return false;
+    }
     this.runtime.queueDecisionForRun(runId, decision);
     await new Promise((r) => setTimeout(r, 15));
     return true;

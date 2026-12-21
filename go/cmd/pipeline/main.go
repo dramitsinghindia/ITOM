@@ -17,13 +17,40 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "-healthcheck" {
+		port := envOr("PORT", "8080")
+		client := &http.Client{Timeout: 2 * time.Second}
+		resp, err := client.Get("http://127.0.0.1:" + port + "/v1/ready")
+		if err != nil || resp.StatusCode != http.StatusOK {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	s := pipeline.NewServer()
 
 	defaultTenant := envOr("TENANT_ID", "default")
 	requireAuth := strings.EqualFold(os.Getenv("REQUIRE_AUTH"), "true")
+	allowDevSecret := strings.EqualFold(os.Getenv("ALLOW_DEV_SECRET"), "true")
 	apiKeys := parseAPIKeys(os.Getenv("API_KEYS"))
 	jwtSecret := []byte(strings.TrimSpace(os.Getenv("JWT_SECRET")))
+	jwtSecretsByKid := parseSecretsMap(os.Getenv("JWT_SECRETS_JSON"))
+	if (requireAuth || strings.EqualFold(os.Getenv("ITOM_ENV"), "production")) && !allowDevSecret {
+		if len(jwtSecret) > 0 && pipeline.IsWeakSecret(string(jwtSecret)) {
+			logger.Error("refusing to start: JWT_SECRET is weak or a default development secret when REQUIRE_AUTH=true")
+			os.Exit(1)
+		}
+		for kid, sec := range jwtSecretsByKid {
+			if pipeline.IsWeakSecret(string(sec)) {
+				logger.Error("refusing to start: JWT_SECRETS_JSON contains weak secret", "kid", kid)
+				os.Exit(1)
+			}
+		}
+		if len(jwtSecret) == 0 && len(jwtSecretsByKid) == 0 && len(apiKeys) == 0 && strings.TrimSpace(os.Getenv("OIDC_JWKS_URL")) == "" && strings.TrimSpace(os.Getenv("OIDC_JWKS_JSON")) == "" {
+			logger.Error("refusing to start: REQUIRE_AUTH=true requires JWT_SECRET, JWT_SECRETS_JSON, OIDC_JWKS_URL, or API_KEYS")
+			os.Exit(1)
+		}
+	}
 	var jwksProvider *pipeline.JWKSProvider
 	if jwksURL := strings.TrimSpace(os.Getenv("OIDC_JWKS_URL")); jwksURL != "" || os.Getenv("OIDC_JWKS_JSON") != "" {
 		var err error
@@ -34,12 +61,14 @@ func main() {
 		}
 	}
 
+	s.MetricsToken = strings.TrimSpace(os.Getenv("METRICS_TOKEN"))
 	s.Gateway.Tenants = pipeline.EnterpriseTenantResolver{
-		JWTSecret:     jwtSecret,
-		JWKS:          jwksProvider,
-		APIKeys:       apiKeys,
-		RequireAuth:   requireAuth,
-		DefaultTenant: defaultTenant,
+		JWTSecret:       jwtSecret,
+		JWTSecretsByKid: jwtSecretsByKid,
+		JWKS:            jwksProvider,
+		APIKeys:         apiKeys,
+		RequireAuth:     requireAuth,
+		DefaultTenant:   defaultTenant,
 	}
 
 	if rps := parseFloatEnv("RATE_LIMIT_RPS", 0); rps > 0 {
@@ -180,11 +209,65 @@ func main() {
 		s.Deduper.Maintenance = adapters.NewMaintenanceChecker(maintURL, 2*time.Second)
 	}
 	if changesURL := strings.TrimSpace(os.Getenv("CHANGES_URL")); changesURL != "" {
-		s.Correlator.Changes = adapters.NewChangeLookup(changesURL, 2*time.Second)
+		s.Correlator.Changes = adapters.NewChangeLookup(changesURL, 2*time.Second).WithToken(strings.TrimSpace(os.Getenv("CHANGES_TOKEN")))
 	}
 	if webhookURL := strings.TrimSpace(os.Getenv("ORCHESTRATOR_WEBHOOK_URL")); webhookURL != "" {
 		s.SetWebhook(webhookURL, strings.TrimSpace(os.Getenv("ORCHESTRATOR_WEBHOOK_KEY")), 5*time.Second)
 		logger.Info("orchestrator correlation webhook enabled", "url", webhookURL)
+	}
+
+	var itsmBridge *adapters.ITSMBridge
+	if itsmURL := strings.TrimSpace(os.Getenv("ITSM_URL")); itsmURL != "" {
+		itsmBridge = adapters.NewITSMBridge(
+			itsmURL,
+			os.Getenv("ITSM_EMAIL"),
+			os.Getenv("ITSM_PASSWORD"),
+			os.Getenv("ITSM_TOKEN"),
+			parseFloatEnv("ITSM_MIN_SCORE", 0.4),
+			5*time.Second,
+		)
+		s.OnGroupLifecycle = func(_ context.Context, g *pipeline.Group) {
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				if err := itsmBridge.HandleGroup(ctx, g); err != nil {
+					logger.Warn("itsm bridge sync error", "group_id", g.GroupID, "err", err)
+				}
+			}()
+		}
+		logger.Info("ITSM bi-directional incident bridge enabled", "url", itsmURL)
+	}
+
+	var lokiCorrelator *adapters.LokiLogCorrelator
+	if lokiURL := strings.TrimSpace(os.Getenv("LOKI_URL")); lokiURL != "" {
+		lokiCorrelator = adapters.NewLokiLogCorrelator(lokiURL, 3*time.Second)
+		logger.Info("Loki log correlation enabled", "url", lokiURL)
+	}
+
+	if itsmBridge != nil || lokiCorrelator != nil {
+		s.PIRFetcher = func(ctx context.Context, g *pipeline.StoredGroup) map[string]interface{} {
+			extra := map[string]interface{}{}
+			if itsmBridge != nil {
+				if ref, ok := itsmBridge.TicketForGroup(g.GroupID); ok {
+					extra["itsm_ticket"] = ref
+				}
+			}
+			if lokiCorrelator != nil {
+				var cands []string
+				if g.RootCause != nil && g.RootCause.CIID != "" {
+					cands = append(cands, g.RootCause.CIID)
+				}
+				for _, a := range g.Alerts {
+					if a != nil && a.Node != "" {
+						cands = append(cands, a.Node)
+					}
+				}
+				if logs := lokiCorrelator.QueryErrorBurst(ctx, g.TenantID, cands, g.OpenedAt.Add(-5*time.Minute), g.LastActivity.Add(2*time.Minute), 20); len(logs) > 0 {
+					extra["correlated_logs"] = logs
+				}
+			}
+			return extra
+		}
 	}
 
 	ctxSweeper, cancelSweeper := context.WithCancel(context.Background())
@@ -259,6 +342,24 @@ func parseAPIKeys(raw string) map[string]string {
 		parts := strings.SplitN(pair, ":", 2)
 		if len(parts) == 2 && strings.TrimSpace(parts[0]) != "" && strings.TrimSpace(parts[1]) != "" {
 			out[strings.TrimSpace(parts[0])] = strings.TrimSpace(parts[1])
+		}
+	}
+	return out
+}
+
+func parseSecretsMap(raw string) map[string][]byte {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	parsed := map[string]string{}
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return nil
+	}
+	out := make(map[string][]byte, len(parsed))
+	for k, v := range parsed {
+		if strings.TrimSpace(v) != "" {
+			out[k] = []byte(strings.TrimSpace(v))
 		}
 	}
 	return out

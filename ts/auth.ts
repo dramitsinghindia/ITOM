@@ -7,6 +7,7 @@ import { Principal } from './orchestrator/orchestrator';
 export interface AuthContext {
   tenantId: string;
   principal?: Principal;
+  scopes?: string[];
   viaJwt: boolean;
   isInternalWebhook: boolean;
 }
@@ -16,8 +17,43 @@ export interface JWTClaims {
   tenant_id?: string;
   tid?: string;
   roles?: string[];
+  scopes?: string[];
+  scope?: string;
   exp?: number;
   nbf?: number;
+}
+
+const WEAK_SECRETS = new Set([
+  'dev-secret',
+  'dev-secret-change-in-production',
+  'itom-dev-signing-secret',
+  'changeme',
+  'secret',
+  'password',
+  'test-secret',
+]);
+
+export function isWeakSecret(secret: string | undefined): boolean {
+  const s = (secret ?? '').trim();
+  if (s.length < 16) return true;
+  return WEAK_SECRETS.has(s.toLowerCase());
+}
+
+export function hasScope(ctx: AuthContext, scope: string): boolean {
+  if (!ctx.viaJwt) return true;
+  const roles = (ctx.principal?.roles ?? []).map((r) => r.toLowerCase());
+  if (roles.includes('admin') || roles.includes('tenant_admin') || roles.includes('sre_lead') || roles.includes('itom_admin')) {
+    return true;
+  }
+  const scopes = ctx.scopes ?? [];
+  if (scopes.includes('*') || scopes.includes('itom:*') || scopes.includes(scope)) {
+    return true;
+  }
+  // Operator / engineer role grants operational writes except freeze/admin governance
+  if (roles.includes('operator') || roles.includes('tier2_specialist') || roles.includes('change_manager')) {
+    return scope !== 'audit:admin';
+  }
+  return false;
 }
 
 export interface JWK {
@@ -79,13 +115,20 @@ export class JWKSStore {
   }
 }
 
-export function verifyHS256JWT(token: string, secret: string, nowSec = Math.floor(Date.now() / 1000)): JWTClaims | null {
+export function verifyHS256JWT(
+  token: string,
+  secret: string | undefined,
+  nowSec = Math.floor(Date.now() / 1000),
+  secretsByKid?: Record<string, string>,
+): JWTClaims | null {
   const parts = token.split('.');
   if (parts.length !== 3) return null;
   try {
-    const hdr = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8')) as { alg?: string };
+    const hdr = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8')) as { alg?: string; kid?: string };
     if (hdr.alg !== 'HS256') return null;
-    const expected = crypto.createHmac('sha256', secret).update(`${parts[0]}.${parts[1]}`).digest();
+    const key = (hdr.kid && secretsByKid?.[hdr.kid]) || secret;
+    if (!key) return null;
+    const expected = crypto.createHmac('sha256', key).update(`${parts[0]}.${parts[1]}`).digest();
     const got = Buffer.from(parts[2], 'base64url');
     if (expected.length !== got.length || !crypto.timingSafeEqual(expected, got)) {
       return null;
@@ -133,6 +176,7 @@ function validateClaims(payloadB64: string, nowSec: number): JWTClaims | null {
 
 export interface AuthConfig {
   jwtSecret?: string;
+  jwtSecretsByKid?: Record<string, string>;
   jwks?: JWKSStore;
   apiKeys: Record<string, string>;
   requireAuth: boolean;
@@ -148,11 +192,11 @@ export async function authenticateRequest(req: http.IncomingMessage, cfg: AuthCo
     token = authHeader.slice(7).trim();
   }
 
-  // 1. JWT Bearer authentication (HS256 or RS256 OIDC JWKS)
-  if ((cfg.jwtSecret || cfg.jwks) && token && token.split('.').length === 3) {
+  // 1. JWT Bearer authentication (HS256 with optional kid rotation or RS256 OIDC JWKS)
+  if ((cfg.jwtSecret || cfg.jwtSecretsByKid || cfg.jwks) && token && token.split('.').length === 3) {
     let claims: JWTClaims | null = null;
-    if (cfg.jwtSecret) {
-      claims = verifyHS256JWT(token, cfg.jwtSecret);
+    if (cfg.jwtSecret || cfg.jwtSecretsByKid) {
+      claims = verifyHS256JWT(token, cfg.jwtSecret, undefined, cfg.jwtSecretsByKid);
     }
     if (!claims && cfg.jwks) {
       claims = await verifyRS256JWT(token, cfg.jwks);
@@ -160,10 +204,16 @@ export async function authenticateRequest(req: http.IncomingMessage, cfg: AuthCo
     if (!claims || !claims.tenant_id) {
       return null;
     }
+    const scopes = Array.isArray(claims.scopes)
+      ? claims.scopes
+      : typeof claims.scope === 'string'
+        ? claims.scope.trim().split(/\s+/).filter(Boolean)
+        : [];
     return {
       tenantId: claims.tenant_id,
       viaJwt: true,
       isInternalWebhook: false,
+      scopes,
       principal: {
         id: claims.sub ?? 'jwt-user',
         tenantId: claims.tenant_id,
@@ -173,7 +223,12 @@ export async function authenticateRequest(req: http.IncomingMessage, cfg: AuthCo
   }
 
   // 2. API Key / Internal Webhook authentication
-  const authRequired = cfg.requireAuth || Object.keys(cfg.apiKeys).length > 0 || Boolean(cfg.jwtSecret) || Boolean(cfg.jwks);
+  const authRequired =
+    cfg.requireAuth ||
+    Object.keys(cfg.apiKeys).length > 0 ||
+    Boolean(cfg.jwtSecret) ||
+    Boolean(cfg.jwtSecretsByKid && Object.keys(cfg.jwtSecretsByKid).length > 0) ||
+    Boolean(cfg.jwks);
   if (authRequired) {
     if (!token) return null;
     if (

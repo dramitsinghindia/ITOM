@@ -40,11 +40,15 @@ type Server struct {
 	TopoStore     *DynamicTopo
 	MaintStore    *DynamicMaintenance
 	Metrics       *MetricsRegistry
+	MetricsToken  string
 	Stream        *SSEBroadcaster
 	Tracer        *OTLPExporter
 	ReadyCheck    func(ctx context.Context) error
-	OnCorrelated  func(ctx context.Context, g *Group)
-	CORSOrigin    string
+	OnCorrelated     func(ctx context.Context, g *Group)
+	OnGroupLifecycle func(ctx context.Context, g *Group)
+	PIRFetcher       func(ctx context.Context, g *StoredGroup) map[string]interface{}
+	Anomaly          *AnomalyDetector
+	CORSOrigin       string
 	Now           func() time.Time
 
 	dlqMu sync.Mutex
@@ -71,6 +75,9 @@ func (d *pipelineDispatcher) Produce(ctx context.Context, topic, key string, val
 		var ev Event
 		if err := json.Unmarshal(value, &ev); err != nil {
 			return fmt.Errorf("decode normalized event: %w", err)
+		}
+		if d.server.Anomaly != nil {
+			d.server.Anomaly.EvaluateEvent(&ev)
 		}
 		d.server.Metrics.EventsIngested.Add(1)
 		if _, err := d.server.Deduper.Handle(ctx, &ev); err != nil {
@@ -107,6 +114,9 @@ func (d *pipelineDispatcher) Produce(ctx context.Context, topic, key string, val
 		if d.server.OnCorrelated != nil && grp.RootCause != nil && grp.Status != "resolved" {
 			d.server.OnCorrelated(ctx, &grp)
 		}
+		if d.server.OnGroupLifecycle != nil {
+			d.server.OnGroupLifecycle(ctx, &grp)
+		}
 	}
 	return nil
 }
@@ -129,6 +139,7 @@ func NewServer() *Server {
 		MaintStore:  maintStore,
 		Metrics:     NewMetricsRegistry(),
 		Stream:      NewSSEBroadcaster(),
+		Anomaly:     NewAnomalyDetector(5, 3.0),
 		CORSOrigin:  "*",
 		Now:         time.Now,
 	}
@@ -408,10 +419,42 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		s.Metrics.WebhookFailures.Load())
 }
 
+func (s *Server) resolveAuthorized(w http.ResponseWriter, r *http.Request, perm string) (string, bool) {
+	if resolver, ok := s.Gateway.Tenants.(EnterpriseTenantResolver); ok {
+		id, err := resolver.ResolveIdentity(r)
+		if err != nil {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return "", false
+		}
+		if perm != "" && !HasPermission(id, perm) {
+			http.Error(w, "forbidden: insufficient scope "+perm, http.StatusForbidden)
+			return "", false
+		}
+		return id.TenantID, true
+	}
+	tenantID, err := s.Gateway.Tenants.Resolve(r)
+	if err != nil {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return "", false
+	}
+	return tenantID, true
+}
+
 func (s *Server) handlePrometheusMetrics(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
+	}
+	if s.MetricsToken != "" {
+		auth := strings.TrimSpace(r.Header.Get("Authorization"))
+		tok := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+		if tok == "" {
+			tok = strings.TrimSpace(r.Header.Get("X-Metrics-Token"))
+		}
+		if tok != s.MetricsToken {
+			http.Error(w, "unauthorized metrics scrape", http.StatusUnauthorized)
+			return
+		}
 	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	_, _ = w.Write([]byte(s.Metrics.RenderPrometheus(s.Persistence.GroupsCount(r.Context()))))
@@ -447,6 +490,11 @@ func (s *Server) handleGroupRoutes(w http.ResponseWriter, r *http.Request) {
 		s.handleRCAFeedback(w, r, groupID)
 		return
 	}
+	if strings.HasSuffix(rest, "/pir") {
+		groupID := strings.TrimSuffix(rest, "/pir")
+		s.handleGroupPIR(w, r, groupID)
+		return
+	}
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -476,14 +524,74 @@ func (s *Server) handleGroupRoutes(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, g)
 }
 
+func (s *Server) handleGroupPIR(w http.ResponseWriter, r *http.Request, groupID string) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	tenantID, authOK := s.resolveAuthorized(w, r, "groups:read")
+	if !authOK {
+		return
+	}
+	if groupID == "" || strings.Contains(groupID, "/") {
+		http.Error(w, "group id required", http.StatusBadRequest)
+		return
+	}
+	g, ok, err := s.Persistence.GetGroup(r.Context(), groupID)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !ok {
+		http.Error(w, "group not found", http.StatusNotFound)
+		return
+	}
+	if g.TenantID != tenantID {
+		http.Error(w, "forbidden: cross-tenant access denied", http.StatusForbidden)
+		return
+	}
+
+	impacted := make([]string, 0, len(g.Alerts))
+	seenCI := map[string]bool{}
+	for _, a := range g.Alerts {
+		if a != nil && a.CIID != "" && !seenCI[a.CIID] {
+			seenCI[a.CIID] = true
+			impacted = append(impacted, a.CIID)
+		}
+	}
+	dedupRatio := 1.0
+	if len(g.Alerts) > 0 {
+		dedupRatio = float64(g.RawEvents) / float64(len(g.Alerts))
+	}
+	pir := map[string]interface{}{
+		"group_id":           g.GroupID,
+		"tenant_id":          g.TenantID,
+		"status":             g.Status,
+		"opened_at":          g.OpenedAt,
+		"last_activity_at":   g.LastActivity,
+		"duration_seconds":   g.LastActivity.Sub(g.OpenedAt).Seconds(),
+		"alert_count":        len(g.Alerts),
+		"raw_event_count":    g.RawEvents,
+		"deduplication_ratio": dedupRatio,
+		"root_cause":         g.RootCause,
+		"candidates":         g.Candidates,
+		"impacted_cis":       impacted,
+	}
+	if s.PIRFetcher != nil {
+		for k, v := range s.PIRFetcher(r.Context(), g) {
+			pir[k] = v
+		}
+	}
+	writeJSON(w, pir)
+}
+
 func (s *Server) handleRCAFeedback(w http.ResponseWriter, r *http.Request, groupID string) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	tenantID, err := s.Gateway.Tenants.Resolve(r)
-	if err != nil {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	tenantID, authOK := s.resolveAuthorized(w, r, "rca:feedback")
+	if !authOK {
 		return
 	}
 	g, ok, err := s.Persistence.GetGroup(r.Context(), groupID)
@@ -578,9 +686,8 @@ func (s *Server) handleUnboundBind(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	tenantID, err := s.Gateway.Tenants.Resolve(r)
-	if err != nil {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	tenantID, authOK := s.resolveAuthorized(w, r, "unbound:write")
+	if !authOK {
 		return
 	}
 	rest := strings.TrimPrefix(r.URL.Path, "/v1/unbound-alerts/")
@@ -618,9 +725,12 @@ func (s *Server) handleUnboundBind(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMaintenance(w http.ResponseWriter, r *http.Request) {
-	tenantID, err := s.Gateway.Tenants.Resolve(r)
-	if err != nil {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	perm := "maintenance:read"
+	if r.Method == http.MethodPost {
+		perm = "maintenance:write"
+	}
+	tenantID, authOK := s.resolveAuthorized(w, r, perm)
+	if !authOK {
 		return
 	}
 	if s.MaintStore == nil {
@@ -662,9 +772,8 @@ func (s *Server) handleMaintenanceDelete(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	tenantID, err := s.Gateway.Tenants.Resolve(r)
-	if err != nil {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	tenantID, authOK := s.resolveAuthorized(w, r, "maintenance:write")
+	if !authOK {
 		return
 	}
 	id := strings.TrimPrefix(r.URL.Path, "/v1/maintenance/")
@@ -676,9 +785,12 @@ func (s *Server) handleMaintenanceDelete(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
-	tenantID, err := s.Gateway.Tenants.Resolve(r)
-	if err != nil {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	perm := "topology:read"
+	if r.Method == http.MethodPost {
+		perm = "topology:write"
+	}
+	tenantID, authOK := s.resolveAuthorized(w, r, perm)
+	if !authOK {
 		return
 	}
 	switch r.Method {
@@ -730,9 +842,8 @@ func (s *Server) handleDLQ(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	tenantID, err := s.Gateway.Tenants.Resolve(r)
-	if err != nil {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	tenantID, authOK := s.resolveAuthorized(w, r, "dlq:read")
+	if !authOK {
 		return
 	}
 	s.dlqMu.Lock()

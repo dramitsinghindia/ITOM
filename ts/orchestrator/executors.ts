@@ -1,6 +1,7 @@
 // ts/orchestrator/executors.ts - Pluggable action executors (collector HTTP
 // bridge, outbound HTTP webhooks with SSRF guards) and notification dispatcher.
 
+import * as crypto from 'crypto';
 import { URL } from 'url';
 import { ActionCall, StepResult } from './orchestrator';
 import { K8sCollector } from './k8s-collector';
@@ -12,6 +13,7 @@ export interface ExecutorConfig extends ITSMConfig {
   allowPrivateWebhooks?: boolean;
   kubeApiUrl?: string;
   kubeToken?: string;
+  prometheusUrl?: string;
 }
 
 export function isPrivateHost(hostname: string): boolean {
@@ -48,6 +50,10 @@ export class ActionExecutorRegistry {
   ): Promise<StepResult> {
     if (call.action === 'http.webhook') {
       return this.runWebhook(tenantId, runId, stepKey, call.args, timeoutMs);
+    }
+
+    if (call.action === 'slo.verify' || (call.action === 'alert.wait_clear' && this.cfg.prometheusUrl)) {
+      return this.verifySLO(runId, stepKey, call.args, timeoutMs);
     }
 
     if (call.action.startsWith('k8s.') && this.k8s.isConfigured()) {
@@ -149,5 +155,47 @@ export class ActionExecutorRegistry {
 
   async notify(event: string, payload: Record<string, unknown>): Promise<void> {
     await this.itsm.dispatch(event, payload);
+  }
+
+  private async verifySLO(
+    runId: string,
+    stepKey: string,
+    args: Record<string, string>,
+    timeoutMs: number,
+  ): Promise<StepResult> {
+    if (!this.cfg.prometheusUrl) {
+      return { ok: true, outputRef: `slo:simulated:${runId}:${stepKey}` };
+    }
+    const base = this.cfg.prometheusUrl.replace(/\/$/, '');
+    const promql = args.promql || 'sum(ALERTS{alertstate="firing"}) or vector(0)';
+    const maxThreshold = args.maxThreshold !== undefined ? Number(args.maxThreshold) : 0;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.min(timeoutMs, 10_000));
+    try {
+      const url = `${base}/api/v1/query?query=${encodeURIComponent(promql)}`;
+      const res = await fetch(url, { signal: controller.signal });
+      if (!res.ok) {
+        return { ok: false, error: `prometheus SLO probe HTTP ${res.status}` };
+      }
+      const payload = (await res.json()) as {
+        status?: string;
+        data?: { result?: Array<{ value?: [number, string] }> };
+      };
+      const series = payload.data?.result ?? [];
+      for (const sample of series) {
+        const val = Number(sample.value?.[1] ?? '0');
+        if (Number.isFinite(val) && val > maxThreshold) {
+          return {
+            ok: false,
+            error: `SLO verification failed: metric=${val} exceeded maxThreshold=${maxThreshold}`,
+          };
+        }
+      }
+      return { ok: true, outputRef: `prometheus:${crypto.createHash('sha1').update(promql).digest('hex').slice(0, 8)}:${series.length}` };
+    } catch (err) {
+      return { ok: false, error: `prometheus SLO probe error: ${(err as Error).message}` };
+    } finally {
+      clearTimeout(timer);
+    }
   }
 }

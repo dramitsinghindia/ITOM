@@ -40,12 +40,12 @@ async function reqJson(
 }
 
 async function main() {
-  const jwtSecret = 'test-jwt-secret';
+  const jwtSecret = 'test-jwt-secret-strong-32-bytes!';
   const app = createITOMTSApp({
     apiKeys: { 'key-t1': 't1', 'key-t2': 't2' },
     jwtSecret,
     requireAuth: true,
-    signingSecret: 'test-secret',
+    signingSecret: 'test-runbook-signing-key-32-bytes!',
   });
   const srv = http.createServer(app.handler);
   await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));

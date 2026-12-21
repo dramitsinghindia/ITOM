@@ -35,6 +35,10 @@ export interface Runbook {
     requiredForEnvironments: string[];
     approverRoles: string[];
     timeoutMs: number;
+    /** Minimum distinct approvers required (defaults to 2 when twoPersonCritical is true on prod critical runs, else 1). */
+    requiredApprovals?: number;
+    /** Enforce 4-eyes / two-person approval for critical risk runbooks in prod. */
+    twoPersonCritical?: boolean;
   };
   maxRunsPerCiPerHour: number;
   steps: Step[];
@@ -81,6 +85,7 @@ export interface RunResult {
   state: RunState;
   reason?: string;
   approvedBy?: string;
+  approvers?: string[];
   completedSteps: string[];
   rolledBackSteps: string[];
 }
@@ -208,8 +213,13 @@ export async function runRunbook(rt: Runtime, req: RunRequest, opts: RunOptions 
       await rt.requestApproval(req, rb.approval.approverRoles, deadline);
     }
 
-    let approvedBy: string | undefined;
-    while (approvedBy === undefined) {
+    const requiredApprovals = Math.max(
+      1,
+      rb.approval.requiredApprovals ??
+        (rb.approval.twoPersonCritical && rb.risk === 'critical' && req.targetCi.environment === 'prod' ? 2 : 1),
+    );
+    const approvers: string[] = [];
+    while (approvers.length < requiredApprovals) {
       const remaining = deadline - rt.now();
       const decision = remaining > 0 ? await rt.waitForDecision(runId, remaining) : null;
       if (decision === null) return finish('aborted', 'approval timed out');
@@ -220,6 +230,7 @@ export async function runRunbook(rt: Runtime, req: RunRequest, opts: RunOptions 
         approver === null ? 'unknown approver'
         : approver.tenantId !== tenantId ? 'approver belongs to another tenant'
         : approver.id === actor ? 'requester cannot approve their own run'
+        : approvers.includes(approver.id) ? 'approver already approved this run (two-person rule requires distinct approvers)'
         : !approver.roles.some((r) => rb.approval.approverRoles.includes(r)) ? 'approver lacks an approver role'
         : null;
       if (problem) {
@@ -230,10 +241,11 @@ export async function runRunbook(rt: Runtime, req: RunRequest, opts: RunOptions 
         await audit('approval.denied', { comment: decision.comment }, decision.approverId);
         return finish('aborted', 'approval denied');
       }
-      await audit('approval.granted', { comment: decision.comment }, decision.approverId);
-      approvedBy = decision.approverId;
+      approvers.push(decision.approverId);
+      await audit('approval.granted', { comment: decision.comment, approvals: approvers.length, required: requiredApprovals }, decision.approverId);
     }
-    result.approvedBy = approvedBy;
+    result.approvers = approvers;
+    result.approvedBy = approvers.join(',');
   }
 
   // ---- 3. Execute, keeping a stack of rollback actions ----

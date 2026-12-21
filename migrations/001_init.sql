@@ -112,3 +112,62 @@ CREATE TABLE IF NOT EXISTS audit_log (
     entry_hash TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_tenant_run ON audit_log(tenant_id, run_id, seq);
+
+-- Cross-replica advisory leases for distributed runbook coordination
+CREATE TABLE IF NOT EXISTS distributed_leases (
+    lease_key TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL
+);
+
+-- Tenant Row-Level Security (enforced when app.tenant_id is bound or role lacks BYPASSRLS)
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'itom_app') THEN
+    CREATE ROLE itom_app NOLOGIN;
+  END IF;
+END $$;
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO itom_app;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO itom_app;
+
+ALTER TABLE configuration_items ENABLE ROW LEVEL SECURITY;
+ALTER TABLE ci_dependencies ENABLE ROW LEVEL SECURITY;
+ALTER TABLE maintenance_windows ENABLE ROW LEVEL SECURITY;
+ALTER TABLE correlation_groups ENABLE ROW LEVEL SECURITY;
+ALTER TABLE unbound_alerts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE rca_feedback ENABLE ROW LEVEL SECURITY;
+ALTER TABLE runbook_runs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE audit_log ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS tenant_iso_ci ON configuration_items;
+CREATE POLICY tenant_iso_ci ON configuration_items
+  USING (NULLIF(current_setting('app.tenant_id', true), '') IS NULL OR tenant_id = current_setting('app.tenant_id', true));
+
+DROP POLICY IF EXISTS tenant_iso_deps ON ci_dependencies;
+CREATE POLICY tenant_iso_deps ON ci_dependencies
+  USING (NULLIF(current_setting('app.tenant_id', true), '') IS NULL OR tenant_id = current_setting('app.tenant_id', true));
+
+DROP POLICY IF EXISTS tenant_iso_maint ON maintenance_windows;
+CREATE POLICY tenant_iso_maint ON maintenance_windows
+  USING (NULLIF(current_setting('app.tenant_id', true), '') IS NULL OR tenant_id = current_setting('app.tenant_id', true));
+
+DROP POLICY IF EXISTS tenant_iso_groups ON correlation_groups;
+CREATE POLICY tenant_iso_groups ON correlation_groups
+  USING (NULLIF(current_setting('app.tenant_id', true), '') IS NULL OR tenant_id = current_setting('app.tenant_id', true));
+
+DROP POLICY IF EXISTS tenant_iso_unbound ON unbound_alerts;
+CREATE POLICY tenant_iso_unbound ON unbound_alerts
+  USING (NULLIF(current_setting('app.tenant_id', true), '') IS NULL OR tenant_id = current_setting('app.tenant_id', true));
+
+DROP POLICY IF EXISTS tenant_iso_feedback ON rca_feedback;
+CREATE POLICY tenant_iso_feedback ON rca_feedback
+  USING (NULLIF(current_setting('app.tenant_id', true), '') IS NULL OR tenant_id = current_setting('app.tenant_id', true));
+
+DROP POLICY IF EXISTS tenant_iso_runs ON runbook_runs;
+CREATE POLICY tenant_iso_runs ON runbook_runs
+  USING (NULLIF(current_setting('app.tenant_id', true), '') IS NULL OR tenant_id = current_setting('app.tenant_id', true));
+
+DROP POLICY IF EXISTS tenant_iso_audit ON audit_log;
+CREATE POLICY tenant_iso_audit ON audit_log
+  USING (NULLIF(current_setting('app.tenant_id', true), '') IS NULL OR tenant_id = current_setting('app.tenant_id', true));

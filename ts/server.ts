@@ -11,7 +11,7 @@ import { signRunbook, signRunbookEd25519 } from './orchestrator/runtime';
 import { ServiceMapAPI } from './service-map/service-map-api';
 import { CiEdge, CiSummary, Health, HealthUpdate, TopologyGraph } from './service-map/topology-utils';
 import { PipelineOrchestratorGlue, CorrelatedGroup, RunbookMapping, CiMetadata } from './glue/pipeline-orchestrator-glue';
-import { authenticateRequest, JWKSStore } from './auth';
+import { authenticateRequest, hasScope, isWeakSecret, JWKSStore } from './auth';
 import { OTLPExporter } from './otlp';
 
 const MAX_BODY_BYTES = 1 << 20; // 1 MiB
@@ -50,6 +50,7 @@ export function createITOMTSApp(cfg: ServerConfig = {}): ITOMTSApp {
   const ed25519PublicKey = cfg.ed25519PublicKey ?? process.env.RUNBOOK_ED25519_PUBLIC_KEY;
   const ed25519PrivateKey = cfg.ed25519PrivateKey ?? process.env.RUNBOOK_ED25519_PRIVATE_KEY;
   const jwtSecret = cfg.jwtSecret ?? process.env.JWT_SECRET;
+  const jwtSecretsByKid = parseSecretsJson(process.env.JWT_SECRETS_JSON);
   const jwksUrl = cfg.jwksUrl ?? process.env.OIDC_JWKS_URL;
   const jwksJson = cfg.jwksJson ?? process.env.OIDC_JWKS_JSON;
   const jwks = jwksUrl || jwksJson ? new JWKSStore({ url: jwksUrl, staticJson: jwksJson }) : undefined;
@@ -57,9 +58,21 @@ export function createITOMTSApp(cfg: ServerConfig = {}): ITOMTSApp {
   const corsOrigin = cfg.corsOrigin ?? process.env.CORS_ORIGIN ?? '*';
   const apiKeys = cfg.apiKeys ?? parseAPIKeys(process.env.API_KEYS ?? '');
   const requireAuth = cfg.requireAuth ?? process.env.REQUIRE_AUTH === 'true';
+  const allowDevSecret = process.env.ALLOW_DEV_SECRET === 'true';
+  const metricsToken = (process.env.METRICS_TOKEN ?? '').trim();
+  const twoPersonCriticalProd = process.env.TWO_PERSON_CRITICAL_PROD === 'true';
   const internalWebhookKey = process.env.INTERNAL_WEBHOOK_KEY ?? '';
   const dataDir = cfg.dataDir ?? process.env.DATA_DIR;
   const postgresDsn = cfg.postgresDsn ?? process.env.POSTGRES_DSN;
+
+  if ((requireAuth || process.env.ITOM_ENV === 'production') && !allowDevSecret) {
+    if (!ed25519PublicKey && isWeakSecret(signingSecret)) {
+      throw new Error('Refusing to start: RUNBOOK_SIGNING_SECRET must be at least 16 chars and not a dev default when REQUIRE_AUTH=true');
+    }
+    if (jwtSecret && isWeakSecret(jwtSecret)) {
+      throw new Error('Refusing to start: JWT_SECRET is weak or a dev default when REQUIRE_AUTH=true');
+    }
+  }
 
   const otlpEndpoint = process.env.OTEL_EXPORTER_OTLP_ENDPOINT ?? '';
   const tracer = otlpEndpoint ? new OTLPExporter(otlpEndpoint, 'itom-orchestrator') : undefined;
@@ -80,6 +93,7 @@ export function createITOMTSApp(cfg: ServerConfig = {}): ITOMTSApp {
       serviceNowAuth: process.env.SERVICENOW_AUTH,
       slackWebhookUrl: process.env.SLACK_WEBHOOK_URL,
       pagerDutyRoutingKey: process.env.PAGERDUTY_ROUTING_KEY,
+      prometheusUrl: process.env.PROMETHEUS_URL,
       allowPrivateWebhooks: cfg.allowPrivateWebhooks ?? process.env.ALLOW_PRIVATE_WEBHOOKS === 'true',
     },
   });
@@ -147,6 +161,7 @@ export function createITOMTSApp(cfg: ServerConfig = {}): ITOMTSApp {
         requiredForEnvironments: ['prod'],
         approverRoles: ['sre_lead'],
         timeoutMs: 900_000,
+        twoPersonCritical: twoPersonCriticalProd,
       },
       maxRunsPerCiPerHour: 5,
       steps: [
@@ -172,6 +187,7 @@ export function createITOMTSApp(cfg: ServerConfig = {}): ITOMTSApp {
         requiredForEnvironments: ['prod'],
         approverRoles: ['sre_lead'],
         timeoutMs: 900_000,
+        twoPersonCritical: twoPersonCriticalProd,
       },
       maxRunsPerCiPerHour: 2,
       steps: [
@@ -284,6 +300,16 @@ export function createITOMTSApp(cfg: ServerConfig = {}): ITOMTSApp {
         return sendJson(res, 200, { status: 'ready', time: Date.now() });
       }
       if (req.method === 'GET' && path === '/metrics') {
+        if (metricsToken) {
+          const authHdr = String(req.headers['authorization'] ?? '').trim();
+          const supplied = authHdr.toLowerCase().startsWith('bearer ')
+            ? authHdr.slice(7).trim()
+            : String(req.headers['x-metrics-token'] ?? '').trim();
+          if (supplied !== metricsToken) {
+            finishLog(401);
+            return sendJson(res, 401, { error: 'unauthorized metrics scrape' });
+          }
+        }
         const runs = orchestrator.listRuns();
         const pending = runs.filter((r) => r.state === 'pending_approval').length;
         const chain = orchestrator.verifyAuditChain();
@@ -320,6 +346,7 @@ export function createITOMTSApp(cfg: ServerConfig = {}): ITOMTSApp {
 
       const authCtx = await authenticateRequest(req, {
         jwtSecret,
+        jwtSecretsByKid,
         jwks,
         apiKeys,
         requireAuth,
@@ -368,6 +395,10 @@ export function createITOMTSApp(cfg: ServerConfig = {}): ITOMTSApp {
         return sendJson(res, 200, orchestrator.listRunbooks());
       }
       if (req.method === 'POST' && path === '/v1/runbooks') {
+        if (!hasScope(authCtx, 'runbooks:write')) {
+          finishLog(403);
+          return sendJson(res, 403, { error: 'forbidden: runbooks:write scope required' });
+        }
         const body = await readJsonBody<Runbook>(req);
         if (!body.signature) {
           body.signature = ed25519PrivateKey
@@ -456,11 +487,19 @@ export function createITOMTSApp(cfg: ServerConfig = {}): ITOMTSApp {
 
       // Audit + Integrity Verification
       if (req.method === 'GET' && path === '/v1/audit/verify') {
+        if (!hasScope(authCtx, 'audit:read')) {
+          finishLog(403);
+          return sendJson(res, 403, { error: 'forbidden: audit:read scope required' });
+        }
         const report = orchestrator.verifyAuditChain();
         finishLog(200);
         return sendJson(res, 200, report);
       }
       if (req.method === 'GET' && path === '/v1/audit') {
+        if (!hasScope(authCtx, 'audit:read')) {
+          finishLog(403);
+          return sendJson(res, 403, { error: 'forbidden: audit:read scope required' });
+        }
         const qTenant = parsed.searchParams.get('tenant_id');
         if (qTenant && qTenant !== tenantId) {
           finishLog(403);
@@ -494,6 +533,10 @@ export function createITOMTSApp(cfg: ServerConfig = {}): ITOMTSApp {
           return sendJson(res, 200, { tenant_id: tenantId, frozen_cis: orchestrator.listChangeFreezes(tenantId) });
         }
         if (req.method === 'POST') {
+          if (!hasScope(authCtx, 'freeze:write')) {
+            finishLog(403);
+            return sendJson(res, 403, { error: 'forbidden: freeze:write scope required' });
+          }
           const body = await readJsonBody<{ ci_id: string; frozen: boolean }>(req);
           if (!body.ci_id) return sendJson(res, 400, { error: 'ci_id is required' });
           orchestrator.setChangeFreeze(tenantId, body.ci_id, Boolean(body.frozen));
@@ -507,6 +550,10 @@ export function createITOMTSApp(cfg: ServerConfig = {}): ITOMTSApp {
           return sendJson(res, 200, orchestrator.listPrincipals(tenantId));
         }
         if (req.method === 'POST') {
+          if (!hasScope(authCtx, 'audit:admin')) {
+            finishLog(403);
+            return sendJson(res, 403, { error: 'forbidden: admin role required to register principals' });
+          }
           const body = await readJsonBody<{ id: string; roles: string[] }>(req);
           if (!body.id || !Array.isArray(body.roles)) {
             return sendJson(res, 400, { error: 'id and roles array are required' });
@@ -856,6 +903,21 @@ function parseAPIKeys(raw: string): Record<string, string> {
     }
   }
   return out;
+}
+
+function parseSecretsJson(raw: string | undefined): Record<string, string> | undefined {
+  const s = (raw ?? '').trim();
+  if (!s) return undefined;
+  try {
+    const parsed = JSON.parse(s) as Record<string, unknown>;
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === 'string' && v.trim()) out[k] = v.trim();
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 if (require.main === module) {

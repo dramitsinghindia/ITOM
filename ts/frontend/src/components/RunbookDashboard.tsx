@@ -5,15 +5,21 @@ import api, { RunbookInfo, RunStatusInfo, AuditEntryInfo, AuditVerifyResult } fr
 interface RunbookDashboardProps {
   tenantId?: string;
   refreshTick?: number;
+  initialTargetCi?: string | null;
 }
 
-function RunbookDashboard({ tenantId = 'default', refreshTick = 0 }: RunbookDashboardProps) {
+function RunbookDashboard({ tenantId = 'default', refreshTick = 0, initialTargetCi = null }: RunbookDashboardProps) {
   const [runbooks, setRunbooks] = useState<RunbookInfo[]>([]);
   const [runs, setRuns] = useState<RunStatusInfo[]>([]);
   const [auditEntries, setAuditEntries] = useState<AuditEntryInfo[]>([]);
   const [auditVerify, setAuditVerify] = useState<AuditVerifyResult | null>(null);
   const [frozenCis, setFrozenCis] = useState<string[]>([]);
-  const [targetCiId, setTargetCiId] = useState<string>('db-orders');
+  const [targetCiId, setTargetCiId] = useState<string>(initialTargetCi || 'db-orders');
+  const [runFilter, setRunFilter] = useState<'all' | 'pending_approval' | 'succeeded' | 'failed'>('all');
+
+  useEffect(() => {
+    if (initialTargetCi) setTargetCiId(initialTargetCi);
+  }, [initialTargetCi]);
   const [targetEnv, setTargetEnv] = useState<'staging' | 'prod'>('staging');
   const [selectedRb, setSelectedRb] = useState<RunbookInfo | null>(null);
   const [paramValues, setParamValues] = useState<Record<string, string>>({});
@@ -219,9 +225,26 @@ function RunbookDashboard({ tenantId = 'default', refreshTick = 0 }: RunbookDash
 
       {runs.length > 0 && (
         <div className="mb-6 border border-slate-200 rounded-lg p-4">
-          <h3 className="text-sm font-semibold text-slate-800 mb-3">Recent Runs</h3>
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <h3 className="text-sm font-semibold text-slate-800">Recent Runs</h3>
+            <div className="flex gap-1.5">
+              {(['all', 'pending_approval', 'succeeded', 'failed'] as const).map((st) => (
+                <button
+                  key={st}
+                  onClick={() => setRunFilter(st)}
+                  className={`px-2 py-0.5 rounded text-[11px] font-medium ${
+                    runFilter === st ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  {st === 'all' ? 'All' : st.replace('_', ' ')}
+                </button>
+              ))}
+            </div>
+          </div>
           <div className="space-y-2">
-            {runs.map((r) => {
+            {runs
+              .filter((r) => runFilter === 'all' || r.state === runFilter)
+              .map((r) => {
               const id = r.run_id ?? r.runId ?? '';
               return (
                 <div key={id} className="flex items-center justify-between text-xs border-b border-slate-100 pb-2">

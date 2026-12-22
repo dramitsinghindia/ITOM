@@ -12,9 +12,18 @@ const ICONS: Record<string, React.ElementType> = {
 interface ServiceMapProps {
   tenantId?: string;
   refreshTick?: number;
+  focusCi?: string | null;
+  onRemediateCi?: (ciId: string) => void;
+  onScheduleMaintenance?: () => void;
 }
 
-function ServiceMap({ tenantId = 'default', refreshTick = 0 }: ServiceMapProps) {
+function ServiceMap({
+  tenantId = 'default',
+  refreshTick = 0,
+  focusCi = null,
+  onRemediateCi,
+  onScheduleMaintenance,
+}: ServiceMapProps) {
   const [services, setServices] = useState<string[]>(['checkout']);
   const [serviceId, setServiceId] = useState<string>('checkout');
   const [nodes, setNodes] = useState<ServiceNode[]>([]);
@@ -51,8 +60,12 @@ function ServiceMap({ tenantId = 'default', refreshTick = 0 }: ServiceMapProps) 
       setNodes(data.nodes);
       setEdges(data.edges);
       setBlast(data.blastRadius && data.blastRadius.length > 0 ? data.blastRadius : []);
+      if (focusCi && data.nodes.some((n) => n.id === focusCi)) {
+        setSelectedCi(focusCi);
+        api.getBlastRadius(serviceId, focusCi, tenantId).then((ids) => setBlast(ids));
+      }
     });
-  }, [serviceId, tenantId, refreshTick]);
+  }, [serviceId, tenantId, refreshTick, focusCi]);
 
   const applyView = (data: { nodes: ServiceNode[]; edges: ServiceEdge[]; blastRadius?: string[] }) => {
     setNodes(data.nodes);
@@ -295,7 +308,16 @@ function ServiceMap({ tenantId = 'default', refreshTick = 0 }: ServiceMapProps) 
         </div>
       )}
 
-      <div className="relative h-[600px] bg-slate-50 rounded-lg border border-slate-200 overflow-auto">
+      <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-600 mb-3">
+        <span className="font-medium text-slate-700">Legend:</span>
+        <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full bg-green-500" /> Healthy</span>
+        <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full bg-amber-500" /> Warning</span>
+        <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full bg-red-500" /> Critical</span>
+        <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full ring-2 ring-red-500 bg-red-100" /> RCA / Blast Radius</span>
+        <span className="ml-auto text-slate-400">Click any CI node to trace downstream blast radius</span>
+      </div>
+
+      <div className="relative h-[560px] bg-slate-50 rounded-lg border border-slate-200 overflow-auto">
         <svg className="absolute w-full h-full pointer-events-none" style={{ top: 0, left: 0 }}>
           <defs>
             <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto">
@@ -360,7 +382,7 @@ function ServiceMap({ tenantId = 'default', refreshTick = 0 }: ServiceMapProps) 
       </div>
 
       {selectedCi && (
-        <div className="mt-4 p-4 bg-amber-50 border border-amber-200 rounded-lg flex items-center justify-between gap-4">
+        <div className="mt-4 p-4 bg-amber-50 border border-amber-200 rounded-lg flex flex-wrap items-center justify-between gap-4">
           <div>
             <h3 className="text-sm font-semibold text-amber-800 flex items-center gap-2">
               <AlertCircle className="h-4 w-4" /> Blast radius from {selectedCi}
@@ -371,14 +393,32 @@ function ServiceMap({ tenantId = 'default', refreshTick = 0 }: ServiceMapProps) 
                 : `${blast.length} CI(s) would be affected: ${blast.join(', ')}`}
             </p>
           </div>
-          {editMode && (
-            <button
-              onClick={handleDeleteSelectedNode}
-              className="flex items-center gap-1 px-3 py-1.5 bg-red-600 text-white text-xs rounded hover:bg-red-700"
-            >
-              <Trash2 className="h-3.5 w-3.5" /> Delete {selectedCi}
-            </button>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            {onRemediateCi && (
+              <button
+                onClick={() => onRemediateCi(selectedCi)}
+                className="px-3 py-1.5 bg-blue-600 text-white text-xs font-medium rounded hover:bg-blue-700"
+              >
+                Remediate {selectedCi}
+              </button>
+            )}
+            {onScheduleMaintenance && (
+              <button
+                onClick={onScheduleMaintenance}
+                className="px-3 py-1.5 bg-white border border-amber-300 text-amber-900 text-xs font-medium rounded hover:bg-amber-100"
+              >
+                Schedule Maintenance
+              </button>
+            )}
+            {editMode && (
+              <button
+                onClick={handleDeleteSelectedNode}
+                className="flex items-center gap-1 px-3 py-1.5 bg-red-600 text-white text-xs rounded hover:bg-red-700"
+              >
+                <Trash2 className="h-3.5 w-3.5" /> Delete {selectedCi}
+              </button>
+            )}
+          </div>
         </div>
       )}
     </div>

@@ -1,17 +1,21 @@
-import { useState, useEffect } from 'react';
-import { Bell, CheckCircle2, AlertTriangle, ThumbsUp, ThumbsDown } from 'lucide-react';
+import { useState, useEffect, useMemo } from 'react';
+import { Bell, CheckCircle2, AlertTriangle, ThumbsUp, ThumbsDown, Search, MapPin, Terminal } from 'lucide-react';
 import api, { AlertGroup } from '../services/api';
 
 interface AlertListProps {
   tenantId?: string;
   refreshTick?: number;
+  onInspectCi?: (ciId: string) => void;
+  onRemediateCi?: (ciId: string) => void;
 }
 
-function AlertList({ tenantId = 'default', refreshTick = 0 }: AlertListProps) {
+function AlertList({ tenantId = 'default', refreshTick = 0, onInspectCi, onRemediateCi }: AlertListProps) {
   const [groups, setGroups] = useState<AlertGroup[]>([]);
   const [loading, setLoading] = useState(true);
   const [selected, setSelected] = useState<AlertGroup | null>(null);
   const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
+  const [filter, setFilter] = useState<'all' | 'open' | 'resolved' | 'high'>('all');
+  const [query, setQuery] = useState('');
 
   useEffect(() => {
     if (refreshTick < 0) return;
@@ -39,13 +43,59 @@ function AlertList({ tenantId = 'default', refreshTick = 0 }: AlertListProps) {
 
   const hasHighRisk = groups.some((g) => (g.root_cause?.score ?? 0) > 0.7 && g.status !== 'resolved');
 
+  const visibleGroups = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return groups.filter((g) => {
+      if (filter === 'open' && g.status === 'resolved') return false;
+      if (filter === 'resolved' && g.status !== 'resolved') return false;
+      if (filter === 'high' && (g.root_cause?.score ?? 0) < 0.7) return false;
+      if (!q) return true;
+      return (
+        g.group_id.toLowerCase().includes(q) ||
+        (g.root_cause?.ci_id ?? '').toLowerCase().includes(q)
+      );
+    });
+  }, [groups, filter, query]);
+
+  const totalRaw = groups.reduce((acc, g) => acc + (g.raw_event_count ?? g.alert_count), 0);
+  const totalDeduped = groups.reduce((acc, g) => acc + g.alert_count, 0);
+
   return (
     <div className="bg-white rounded-xl shadow border border-slate-200 p-6">
-      <div className="flex items-center justify-between mb-6">
-        <h2 className="text-lg font-semibold">Alert Groups ({tenantId})</h2>
-        <div className="flex items-center gap-2">
-          <Bell className={`h-5 w-5 ${hasHighRisk ? 'text-red-500 animate-pulse' : 'text-slate-400'}`} />
-          <span className="text-sm font-medium text-slate-600">{groups.length} groups</span>
+      <div className="flex flex-wrap items-center justify-between gap-4 mb-5">
+        <div className="flex items-center gap-3">
+          <h2 className="text-lg font-semibold">Alert Groups ({tenantId})</h2>
+          {totalRaw > 0 && (
+            <span className="text-xs px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 font-medium">
+              Noise compression: {totalRaw} → {totalDeduped}
+            </span>
+          )}
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative">
+            <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-2" />
+            <input
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Filter group or CI…"
+              className="pl-8 pr-2.5 py-1 text-xs border border-slate-300 rounded-md w-44"
+            />
+          </div>
+          {(['all', 'open', 'high', 'resolved'] as const).map((f) => (
+            <button
+              key={f}
+              onClick={() => setFilter(f)}
+              className={`px-2.5 py-1 rounded-md text-xs font-medium capitalize ${
+                filter === f ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+              }`}
+            >
+              {f === 'high' ? 'High Risk' : f}
+            </button>
+          ))}
+          <div className="flex items-center gap-1.5 ml-2">
+            <Bell className={`h-4 w-4 ${hasHighRisk ? 'text-red-500 animate-pulse' : 'text-slate-400'}`} />
+            <span className="text-xs font-medium text-slate-600">{visibleGroups.length}/{groups.length}</span>
+          </div>
         </div>
       </div>
 
@@ -55,8 +105,8 @@ function AlertList({ tenantId = 'default', refreshTick = 0 }: AlertListProps) {
 
       {loading ? (
         <p className="text-slate-500">Loading groups…</p>
-      ) : groups.length === 0 ? (
-        <p className="text-slate-500">No active alert groups for tenant {tenantId}.</p>
+      ) : visibleGroups.length === 0 ? (
+        <p className="text-slate-500">No matching alert groups for tenant {tenantId}.</p>
       ) : (
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
@@ -73,7 +123,7 @@ function AlertList({ tenantId = 'default', refreshTick = 0 }: AlertListProps) {
               </tr>
             </thead>
             <tbody>
-              {groups.map((g) => {
+              {visibleGroups.map((g) => {
                 const isFlapping = Object.values(g.alerts ?? {}).some((a) => a.flapping);
                 return (
                   <tr key={g.group_id} className="border-b border-slate-100 hover:bg-slate-50">
@@ -97,13 +147,31 @@ function AlertList({ tenantId = 'default', refreshTick = 0 }: AlertListProps) {
                     <td className="py-3 text-sm text-slate-600">
                       {new Date(g.opened_at).toLocaleTimeString()}
                     </td>
-                    <td className="py-3">
+                    <td className="py-3 flex flex-wrap gap-1.5">
                       <button
                         onClick={() => setSelected(selected?.group_id === g.group_id ? null : g)}
-                        className="text-xs bg-blue-600 text-white px-3 py-1.5 rounded hover:bg-blue-700"
+                        className="text-xs bg-blue-600 text-white px-2.5 py-1 rounded hover:bg-blue-700"
                       >
-                        {selected?.group_id === g.group_id ? 'Hide' : 'View'}
+                        {selected?.group_id === g.group_id ? 'Hide' : 'Details'}
                       </button>
+                      {g.root_cause?.ci_id && onInspectCi && (
+                        <button
+                          onClick={() => onInspectCi(g.root_cause!.ci_id)}
+                          className="text-xs border border-slate-300 px-2 py-1 rounded hover:bg-slate-100 inline-flex items-center gap-1"
+                          title="Inspect CI on Service Map"
+                        >
+                          <MapPin className="h-3 w-3" /> Map
+                        </button>
+                      )}
+                      {g.root_cause?.ci_id && onRemediateCi && (
+                        <button
+                          onClick={() => onRemediateCi(g.root_cause!.ci_id)}
+                          className="text-xs border border-slate-300 px-2 py-1 rounded hover:bg-slate-100 inline-flex items-center gap-1"
+                          title="Open Runbooks for CI"
+                        >
+                          <Terminal className="h-3 w-3" /> Fix
+                        </button>
+                      )}
                     </td>
                   </tr>
                 );

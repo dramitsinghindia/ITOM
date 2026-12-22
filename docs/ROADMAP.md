@@ -14,10 +14,10 @@ Prioritized roadmap to evolve the ITOM system into a resilient, observable, AI-a
 
 - [x] **Log template mining & anomaly clustering** — Added Drain-style variable-masking log template miner (`go/pipeline/adapters/log_miner.go`) to cluster Loki error excerpts into ranked templates with counts and impacted services.
 - [x] **Seasonal & multivariate anomaly detection** — Added hour-of-week (168-bucket) `SeasonalAnomalyDetector` (`go/pipeline/anomaly_seasonal.go`) to prevent false positives across diurnal/weekly traffic cycles.
-- [ ] **Grounded LLM Post-Incident Review (PIR) drafting** — Generate structured PIR drafts from correlated alerts, blast radius, recent changes, and Loki error excerpts, citing exact event/log IDs.
-- [ ] **Embedding-based dynamic correlation & RCA feedback loop** — Group semantically similar alerts lacking CMDB edges and re-weight RCA scoring from SRE `rca-feedback`.
-- [ ] **Runbook recommendation engine** — Rank historical runbooks by past resolution success rate and MTTR for a given root-cause CI and alert pattern.
-- [ ] **AI evaluation harness & PII scrubbing checks** — Measure precision/recall, hallucination rate, and prompt-injection resilience offline before enabling autonomous remediation.
+- [x] **Grounded LLM Post-Incident Review (PIR) drafting** — Added `GenerateGroundedPIR` (`go/pipeline/pir_draft.go`) producing PII-redacted PIR drafts citing exact alert, change, and log-cluster IDs.
+- [x] **Embedding-based dynamic correlation & RCA feedback loop** — Added `ShouldGroupSemantically` and bounded `RCAFeedbackTuner` (`go/pipeline/ai_correlation.go`).
+- [x] **Runbook recommendation engine** — Added `RunbookRecommender` (`go/pipeline/runbook_recommender.go`) ranking runbooks by Laplace-smoothed success rate and MTTR.
+- [x] **AI evaluation harness & PII scrubbing checks** — Added `RunAIEval` and `DetectPromptInjection` (`go/pipeline/ai_eval.go`) with unit tests in `go/pipeline/phase2_ai_test.go`.
 
 ## Phase 3 — Strategic (Quarter+)
 

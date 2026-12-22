@@ -71,7 +71,7 @@ async function main() {
   // Priority derivation
   check(derivePriority(group()) === 'P1', 'critical severity -> P1');
   check(derivePriority(group({ alerts: { a: { severity: 'minor' } }, root_cause: { ci_id: 'x', score: 0.2 } })) === 'P3', 'minor -> P3');
-  check(derivePriority(group({ alerts: {} })) === 'P4', 'empty -> P4');
+  check(derivePriority(group({ alerts: {}, root_cause: undefined })) === 'P4', 'empty -> P4');
 
   // Description includes root cause + candidates + counts
   const desc = buildDescription(group());

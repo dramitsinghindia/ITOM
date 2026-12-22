@@ -5,6 +5,8 @@ ITOM (IT Operations Management) system — alert pipeline, runbook orchestration
 > **User Manual**: See [docs/USER_MANUAL.md](docs/USER_MANUAL.md) for the full operational guide, API walkthroughs, ITSM integration, configuration reference, and Docker test commands.
 >
 > **Roadmap**: See [docs/ROADMAP.md](docs/ROADMAP.md) for planned enterprise hardening and AI/NLP features.
+>
+> **Bring Your Own ITSM**: See [docs/ITSM_INTEGRATION.md](docs/ITSM_INTEGRATION.md) for vendor-neutral COTS connectors (ServiceNow, Jira SM, generic webhook) via `ts/itsm`.
 
 ## Architecture
 
@@ -37,6 +39,7 @@ ts/
 ├── orchestrator/       # Runbook orchestrator (RBAC, approval gates, HMAC signatures, rollback)
 ├── service-map/        # Service map (blast radius, layered layout, health updates)
 ├── glue/               # Pipeline → orchestrator glue with CI metadata & idempotency
+├── itsm/               # Vendor-neutral ITSM/COTS connectors (ServiceNow, Jira, webhook) + runner
 └── frontend/           # React + Tailwind dashboard (Service Map, Alerts, Runbooks)
 ```
 

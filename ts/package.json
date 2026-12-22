@@ -7,13 +7,15 @@
     "build": "tsc",
     "start": "ts-node server.ts",
     "start:dist": "node dist/server.js",
+    "start:itsm": "ts-node itsm/runner.ts",
     "test:orchestrator": "ts-node orchestrator/orchestrator.test.ts",
     "test:durable": "ts-node orchestrator/durable-store.test.ts",
     "test:glue": "ts-node glue/pipeline-orchestrator-glue.test.ts",
     "test:service-map": "ts-node service-map/service-map.test.ts",
     "test:server": "ts-node server.test.ts",
     "test:hardening": "ts-node orchestrator/enterprise-hardening.test.ts",
-    "test": "npm run test:orchestrator && npm run test:durable && npm run test:glue && npm run test:service-map && npm run test:server && npm run test:hardening"
+    "test:itsm": "ts-node itsm/bridge.test.ts",
+    "test": "npm run test:orchestrator && npm run test:durable && npm run test:glue && npm run test:service-map && npm run test:server && npm run test:hardening && npm run test:itsm"
   },
   "devDependencies": {
     "typescript": "^5.4.0",

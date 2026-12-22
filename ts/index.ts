@@ -3,3 +3,4 @@
 export * from './orchestrator';
 export * from './service-map';
 export * from './glue';
+export * from './itsm';
